@@ -1,10 +1,14 @@
 import React, { useEffect, useState } from 'react';
 import { ArrowLeft, ExternalLink, Heart, Bookmark } from 'lucide-react';
-import type { ArtworkDetail } from '../types/artchive';
+import type { ArtworkDetail, ArtworkSummary } from '../types/artchive';
 import { ArtworkCard } from './ArtworkCard';
 
 interface ArtworkDetailViewProps {
   artworkId: string;
+  likedIds: Set<string>;
+  savedArtworkIds: Set<string>;
+  onToggleLike: (artworkId: string) => void;
+  onOpenSaveModal: (artwork: ArtworkSummary) => void;
   onBack: () => void;
   onSelectArtwork: (id: string) => void;
 }
@@ -26,6 +30,10 @@ function formatStatPercent(raw: number | null): { label: string; widthPct: numbe
 
 export const ArtworkDetailView: React.FC<ArtworkDetailViewProps> = ({
   artworkId,
+  likedIds,
+  savedArtworkIds,
+  onToggleLike,
+  onOpenSaveModal,
   onBack,
   onSelectArtwork,
 }) => {
@@ -117,6 +125,8 @@ export const ArtworkDetailView: React.FC<ArtworkDetailViewProps> = ({
   const hasColorAnalysis = detail.colors.length > 0 || detail.colorStats !== null;
   const satStat = formatStatPercent(detail.colorStats?.averageSaturation ?? null);
   const lightStat = formatStatPercent(detail.colorStats?.averageLightness ?? null);
+  const isLiked = likedIds.has(detail.id);
+  const isSaved = savedArtworkIds.has(detail.id);
 
   return (
     <section className="max-w-[1440px] mx-auto px-4 sm:px-8 py-8 sm:py-12">
@@ -214,31 +224,35 @@ export const ArtworkDetailView: React.FC<ArtworkDetailViewProps> = ({
             )}
           </div>
 
-          {/* Read-only notice for Like / Archive */}
-          <div className="border border-[#E4DFD5] bg-[#F4F0E8] p-4 space-y-3">
-            <div className="flex items-center gap-2.5">
-              <button
-                type="button"
-                disabled
-                aria-disabled="true"
-                className="flex-1 inline-flex items-center justify-center gap-2 py-2 px-3 border border-[#D4CEC2] bg-[#FBF9F5] text-xs font-medium text-[#8A847B] cursor-not-allowed"
-              >
-                <Heart className="w-3.5 h-3.5" />
-                <span>좋아요</span>
-              </button>
-              <button
-                type="button"
-                disabled
-                aria-disabled="true"
-                className="flex-1 inline-flex items-center justify-center gap-2 py-2 px-3 border border-[#D4CEC2] bg-[#FBF9F5] text-xs font-medium text-[#8A847B] cursor-not-allowed"
-              >
-                <Bookmark className="w-3.5 h-3.5" />
-                <span>컬렉션 저장</span>
-              </button>
-            </div>
-            <p className="text-[11px] text-[#6B6861]">
-              이용자별 좋아요 및 컬렉션 변경 기능은 추후 인증과 접근 권한을 설정한 후 연결됩니다.
-            </p>
+          {/* Interactive Like & Save to Collection Controls */}
+          <div className="flex items-center gap-3">
+            <button
+              type="button"
+              onClick={() => onToggleLike(detail.id)}
+              aria-pressed={isLiked}
+              className={`flex-1 inline-flex items-center justify-center gap-2 py-2.5 px-4 border text-xs font-medium transition-colors cursor-pointer ${
+                isLiked
+                  ? 'border-[#141413] bg-[#141413] text-[#FBF9F5]'
+                  : 'border-[#141413] bg-[#FFFFFF] text-[#141413] hover:bg-[#F4F0E8]'
+              }`}
+            >
+              <Heart className={`w-4 h-4 ${isLiked ? 'fill-current' : ''}`} />
+              <span>{isLiked ? '좋아요 완료' : '좋아요'}</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => onOpenSaveModal(detail)}
+              aria-pressed={isSaved}
+              className={`flex-1 inline-flex items-center justify-center gap-2 py-2.5 px-4 border text-xs font-medium transition-colors cursor-pointer ${
+                isSaved
+                  ? 'border-[#141413] bg-[#141413] text-[#FBF9F5]'
+                  : 'border-[#141413] bg-[#FFFFFF] text-[#141413] hover:bg-[#F4F0E8]'
+              }`}
+            >
+              <Bookmark className={`w-4 h-4 ${isSaved ? 'fill-current' : ''}`} />
+              <span>{isSaved ? '컬렉션에 저장됨' : '컬렉션 저장'}</span>
+            </button>
           </div>
 
           {/* Accession Metadata */}
@@ -381,7 +395,7 @@ export const ArtworkDetailView: React.FC<ArtworkDetailViewProps> = ({
               </div>
             ) : (
               <div className="border border-[#E4DFD5] bg-[#FFFFFF] p-4 text-xs text-[#6B6861]">
-                분석 정보 없음
+                정보 없음
               </div>
             )}
           </div>
@@ -418,7 +432,7 @@ export const ArtworkDetailView: React.FC<ArtworkDetailViewProps> = ({
               </div>
             ) : (
               <div className="border border-[#E4DFD5] bg-[#FFFFFF] p-4 text-xs text-[#6B6861]">
-                분석 정보 없음
+                정보 없음
               </div>
             )}
           </div>
@@ -438,9 +452,17 @@ export const ArtworkDetailView: React.FC<ArtworkDetailViewProps> = ({
                 색감 유사도(50%) · 감정 유사도(30%) · 미술 사조 일치(20%) 종합 점수 기준 상위 {detail.similarArtworks.length}점
               </p>
             </div>
-            <div className="columns-1 sm:columns-2 md:columns-3 lg:columns-4 xl:columns-5 gap-6">
+            <div className="columns-2 md:columns-3 lg:columns-4 xl:columns-5 gap-4 sm:gap-6">
               {detail.similarArtworks.map((sim) => (
-                <ArtworkCard key={sim.id} artwork={sim} onSelect={onSelectArtwork} />
+                <ArtworkCard
+                  key={sim.id}
+                  artwork={sim}
+                  onSelect={onSelectArtwork}
+                  isLiked={likedIds.has(sim.id)}
+                  isSaved={savedArtworkIds.has(sim.id)}
+                  onToggleLike={onToggleLike}
+                  onOpenSaveModal={onOpenSaveModal}
+                />
               ))}
             </div>
           </>
@@ -455,9 +477,17 @@ export const ArtworkDetailView: React.FC<ArtworkDetailViewProps> = ({
                 기준 작품의 색감 분석 정보가 없어 종합 유사도 점수를 산출하지 않고, 감정 응답 분포가 유사한 작품을 별도로 제공합니다.
               </p>
             </div>
-            <div className="columns-1 sm:columns-2 md:columns-3 lg:columns-4 xl:columns-5 gap-6">
+            <div className="columns-2 md:columns-3 lg:columns-4 xl:columns-5 gap-4 sm:gap-6">
               {detail.similarArtworks.map((sim) => (
-                <ArtworkCard key={sim.id} artwork={sim} onSelect={onSelectArtwork} />
+                <ArtworkCard
+                  key={sim.id}
+                  artwork={sim}
+                  onSelect={onSelectArtwork}
+                  isLiked={likedIds.has(sim.id)}
+                  isSaved={savedArtworkIds.has(sim.id)}
+                  onToggleLike={onToggleLike}
+                  onOpenSaveModal={onOpenSaveModal}
+                />
               ))}
             </div>
           </>

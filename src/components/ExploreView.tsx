@@ -10,12 +10,20 @@ import { ArtworkCard } from './ArtworkCard';
 
 interface ExploreViewProps {
   health: HealthResponse;
+  likedIds: Set<string>;
+  savedArtworkIds: Set<string>;
+  onToggleLike: (artworkId: string) => void;
+  onOpenSaveModal: (artwork: ArtworkSummary) => void;
   onSelectArtwork: (id: string) => void;
   onStartTasteTest: () => void;
 }
 
 export const ExploreView: React.FC<ExploreViewProps> = ({
   health,
+  likedIds,
+  savedArtworkIds,
+  onToggleLike,
+  onOpenSaveModal,
   onSelectArtwork,
   onStartTasteTest,
 }) => {
@@ -138,7 +146,7 @@ export const ExploreView: React.FC<ExploreViewProps> = ({
             작품 탐색
           </h1>
           <p className="text-sm text-[#5C5852] mt-2 max-w-xl">
-            색감과 감정, 미술 사조의 결을 따라 작품을 둘러보며 나만의 미술 취향을 발견해 보세요.
+            색감과 감정, 미술 사조의 결을 따라 작품을 둘러보고 마음에 드는 작품에 좋아요나 컬렉션 저장을 남겨 보세요.
           </p>
         </div>
 
@@ -175,7 +183,7 @@ export const ExploreView: React.FC<ExploreViewProps> = ({
       </div>
 
       {/* Search & Filter Toolbar */}
-      <div className="mb-10 space-y-5">
+      <div className="mb-10 space-y-4">
         {/* Row 1: Search + Emotion/Style/Museum Selects */}
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-3">
           <form onSubmit={handleSearchSubmit} className="lg:col-span-4 relative flex items-center">
@@ -254,9 +262,9 @@ export const ExploreView: React.FC<ExploreViewProps> = ({
           </div>
         </div>
 
-        {/* Row 2: Visual Color Swatch Filter (color_family >= 20%) */}
+        {/* Row 2: Intuitive Circular Color Swatch Filter (color_family >= 20%) */}
         {filters.colorFamilies.length > 0 && (
-          <div className="border border-[#E4DFD5] bg-[#FFFFFF] p-3.5 sm:p-4 flex flex-col md:flex-row md:items-center justify-between gap-3">
+          <div className="border-y border-[#E4DFD5] py-3.5 flex flex-col md:flex-row md:items-center justify-between gap-3">
             <div className="flex flex-wrap items-center gap-2">
               <span className="text-xs font-medium text-[#5C5852] mr-1 whitespace-nowrap">
                 색상 계열
@@ -267,7 +275,7 @@ export const ExploreView: React.FC<ExploreViewProps> = ({
                 className={`px-3 py-1.5 text-xs border transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
                   colorFamily === ''
                     ? 'bg-[#141413] text-[#FBF9F5] border-[#141413]'
-                    : 'bg-[#FBF9F5] text-[#5C5852] border-[#E4DFD5] hover:border-[#141413] hover:text-[#141413]'
+                    : 'bg-[#FFFFFF] text-[#5C5852] border-[#E4DFD5] hover:border-[#141413] hover:text-[#141413]'
                 }`}
               >
                 전체
@@ -283,12 +291,12 @@ export const ExploreView: React.FC<ExploreViewProps> = ({
                     className={`inline-flex items-center gap-2 px-3 py-1.5 text-xs border transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
                       isSelected
                         ? 'bg-[#141413] text-[#FBF9F5] border-[#141413]'
-                        : 'bg-[#FBF9F5] text-[#141413] border-[#E4DFD5] hover:border-[#141413]'
+                        : 'bg-[#FFFFFF] text-[#141413] border-[#E4DFD5] hover:border-[#141413]'
                     }`}
                   >
                     <span
                       aria-hidden="true"
-                      className="w-3.5 h-3.5 border border-black/15 shrink-0"
+                      className="w-3.5 h-3.5 rounded-full border border-black/15 shrink-0"
                       style={{ backgroundColor: cf.swatchHex }}
                     />
                     <span>{cf.name}</span>
@@ -353,7 +361,7 @@ export const ExploreView: React.FC<ExploreViewProps> = ({
         </div>
       </div>
 
-      {/* Masonry Grid (Desktop 4-5 columns) */}
+      {/* Masonry Grid (Mobile 2 cols, Desktop 4-5 cols) */}
       {error ? (
         <div className="border border-[#E4DFD5] bg-[#FFFFFF] p-10 text-center">
           <p className="text-sm text-[#8C3B2B] mb-4">{error}</p>
@@ -366,7 +374,7 @@ export const ExploreView: React.FC<ExploreViewProps> = ({
           </button>
         </div>
       ) : loading ? (
-        <div className="columns-1 sm:columns-2 md:columns-3 lg:columns-4 xl:columns-5 gap-6">
+        <div className="columns-2 md:columns-3 lg:columns-4 xl:columns-5 gap-4 sm:gap-6">
           {Array.from({ length: 10 }).map((_, idx) => (
             <div key={idx} className="break-inside-avoid mb-8">
               <div
@@ -398,12 +406,16 @@ export const ExploreView: React.FC<ExploreViewProps> = ({
         </div>
       ) : (
         <>
-          <div className="columns-1 sm:columns-2 md:columns-3 lg:columns-4 xl:columns-5 gap-6">
+          <div className="columns-2 md:columns-3 lg:columns-4 xl:columns-5 gap-4 sm:gap-6">
             {items.map((artwork) => (
               <ArtworkCard
                 key={artwork.id}
                 artwork={artwork}
                 onSelect={onSelectArtwork}
+                isLiked={likedIds.has(artwork.id)}
+                isSaved={savedArtworkIds.has(artwork.id)}
+                onToggleLike={onToggleLike}
+                onOpenSaveModal={onOpenSaveModal}
               />
             ))}
           </div>

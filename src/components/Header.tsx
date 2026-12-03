@@ -1,14 +1,21 @@
 import React from 'react';
-import type { DemoUser } from '../types/artchive';
+import { User } from 'lucide-react';
+import type { MeStateResponse } from '../types/artchive';
 
-export type NavTab = 'explore' | 'tastetest' | 'foryou' | 'mytaste' | 'myarchive' | 'connection';
+export type NavTab =
+  | 'welcome'
+  | 'explore'
+  | 'tastetest'
+  | 'foryou'
+  | 'mytaste'
+  | 'myarchive'
+  | 'connection';
 
 interface HeaderProps {
   activeTab: NavTab;
   onSelectTab: (tab: NavTab) => void;
-  demoUsers: DemoUser[];
-  selectedUserId: number;
-  onSelectUser: (userId: number) => void;
+  meState: MeStateResponse | null;
+  onOpenAccountModal: () => void;
 }
 
 const NAV_ITEMS: { id: NavTab; label: string }[] = [
@@ -16,28 +23,20 @@ const NAV_ITEMS: { id: NavTab; label: string }[] = [
   { id: 'foryou', label: '맞춤 추천' },
   { id: 'mytaste', label: '나의 취향' },
   { id: 'myarchive', label: '나의 아카이브' },
-  { id: 'connection', label: '연결 상태' },
 ];
 
 export const Header: React.FC<HeaderProps> = ({
   activeTab,
   onSelectTab,
-  demoUsers,
-  selectedUserId,
-  onSelectUser,
+  meState,
+  onOpenAccountModal,
 }) => {
-  const userOptions =
-    demoUsers.length > 0
-      ? demoUsers
-      : [
-          { userId: 1, username: 'user01', displayName: 'user01' },
-          { userId: 2, username: 'user02', displayName: 'user02' },
-          { userId: 3, username: 'user03', displayName: 'user03' },
-        ];
+  const sessionLabel =
+    meState?.mode === 'user' ? meState.user.displayName : '시연 세션';
 
   return (
-    <header className="sticky top-0 z-30 w-full bg-[#FBF9F5] border-b border-[#E4DFD5]">
-      <div className="max-w-[1600px] mx-auto px-4 sm:px-8 py-3 flex items-center justify-between gap-4 sm:gap-8">
+    <header className="sticky top-0 z-30 w-full bg-[#FBF9F5]/95 backdrop-blur-xs border-b border-[#E4DFD5]">
+      <div className="max-w-[1600px] mx-auto px-4 sm:px-8 py-2.5 sm:py-3 flex items-center justify-between gap-4 sm:gap-8">
         <button
           type="button"
           onClick={() => onSelectTab('explore')}
@@ -75,32 +74,20 @@ export const Header: React.FC<HeaderProps> = ({
           })}
         </nav>
 
-        <div className="flex items-center gap-2.5 shrink-0">
-          <label
-            htmlFor="demo-user-select"
-            className="hidden sm:inline text-[11px] text-[#6B6861] whitespace-nowrap"
-          >
-            시연용 프로필 선택
-          </label>
-          <select
-            id="demo-user-select"
-            aria-label="시연용 프로필 선택"
-            value={selectedUserId}
-            onChange={(e) => onSelectUser(Number(e.target.value))}
-            className="px-3 py-1.5 text-xs font-medium bg-[#FFFFFF] border border-[#141413] text-[#141413] focus:outline-none focus:ring-1 focus:ring-[#141413] whitespace-nowrap shrink-0 cursor-pointer"
-          >
-            {userOptions.map((u) => (
-              <option key={u.userId} value={u.userId}>
-                {u.username} (ID {u.userId})
-              </option>
-            ))}
-          </select>
-        </div>
+        <button
+          type="button"
+          onClick={onOpenAccountModal}
+          aria-label="이용자 세션 및 DB 계정 설정 열기"
+          className="inline-flex items-center gap-2 px-3 py-1.5 text-xs font-medium bg-[#FFFFFF] border border-[#E4DFD5] hover:border-[#141413] text-[#141413] transition-colors whitespace-nowrap shrink-0 cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#141413]"
+        >
+          <User className="w-3.5 h-3.5 text-[#5C5852]" />
+          <span>{sessionLabel}</span>
+        </button>
       </div>
 
       <nav
         aria-label="모바일 메뉴"
-        className="lg:hidden border-t border-[#E4DFD5] bg-[#FBF9F5] px-4 py-2 flex items-center justify-between gap-3 overflow-x-auto"
+        className="lg:hidden border-t border-[#E4DFD5] bg-[#FBF9F5] px-4 py-1.5 flex items-center justify-between gap-3 overflow-x-auto"
       >
         {NAV_ITEMS.map((item) => {
           const isActive = activeTab === item.id;

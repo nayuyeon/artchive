@@ -1,15 +1,21 @@
 import React, { useState } from 'react';
-import { ExternalLink } from 'lucide-react';
+import { Bookmark, ExternalLink, Heart } from 'lucide-react';
 import type { ArtworkSummary } from '../types/artchive';
 
 interface ArtworkCardProps {
   artwork: ArtworkSummary;
   onSelect: (id: string) => void;
+  isLiked?: boolean;
+  isSaved?: boolean;
+  onToggleLike?: (artworkId: string) => void;
+  onOpenSaveModal?: (artwork: ArtworkSummary) => void;
+  extraAction?: React.ReactNode;
   recommendationBreakdown?: {
     total: number;
     color: number;
     emotion: number;
     style: number;
+    reason?: string;
   };
 }
 
@@ -21,10 +27,17 @@ function formatPercent(ratio: number): string {
 export const ArtworkCard: React.FC<ArtworkCardProps> = ({
   artwork,
   onSelect,
+  isLiked = false,
+  isSaved = false,
+  onToggleLike,
+  onOpenSaveModal,
+  extraAction,
   recommendationBreakdown,
 }) => {
   const [imgFailed, setImgFailed] = useState(false);
   const canShowImage = artwork.rightsVerified && Boolean(artwork.imageUrl) && !imgFailed;
+  const hasActions = Boolean(onToggleLike || onOpenSaveModal);
+  const keepActionsVisible = isLiked || isSaved;
 
   return (
     <article
@@ -42,7 +55,7 @@ export const ArtworkCard: React.FC<ArtworkCardProps> = ({
     >
       {/* Visual Frame: Original Aspect Ratio Preserved */}
       {canShowImage && artwork.imageUrl ? (
-        <div className="overflow-hidden bg-[#F4F0E8] border border-[#E4DFD5]">
+        <div className="relative overflow-hidden bg-[#F4F0E8]">
           <img
             src={artwork.imageUrl}
             alt={`${artwork.title} (${artwork.artistName})`}
@@ -51,9 +64,118 @@ export const ArtworkCard: React.FC<ArtworkCardProps> = ({
             onError={() => setImgFailed(true)}
             className="w-full h-auto block transition-transform duration-300 ease-out group-hover:scale-[1.015]"
           />
+
+          {hasActions && (
+            <div
+              className={`absolute top-2.5 right-2.5 z-10 flex items-center gap-1.5 transition-opacity duration-150 ${
+                keepActionsVisible
+                  ? 'opacity-100'
+                  : 'opacity-100 sm:opacity-0 sm:group-hover:opacity-100 sm:group-focus-within:opacity-100'
+              }`}
+            >
+              {onToggleLike && (
+                <button
+                  type="button"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    onToggleLike(artwork.id);
+                  }}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter' || e.key === ' ') {
+                      e.stopPropagation();
+                    }
+                  }}
+                  aria-label={isLiked ? '좋아요 취소' : '작품 좋아요'}
+                  aria-pressed={isLiked}
+                  className={`w-9 h-9 flex items-center justify-center border transition-colors cursor-pointer ${
+                    isLiked
+                      ? 'bg-[#141413] border-[#141413] text-[#FBF9F5]'
+                      : 'bg-[#FBF9F5]/92 border-[#D4CEC2] text-[#141413] hover:bg-[#FFFFFF] hover:border-[#141413]'
+                  }`}
+                >
+                  <Heart className={`w-4 h-4 ${isLiked ? 'fill-current' : ''}`} />
+                </button>
+              )}
+
+              {onOpenSaveModal && (
+                <button
+                  type="button"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    onOpenSaveModal(artwork);
+                  }}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter' || e.key === ' ') {
+                      e.stopPropagation();
+                    }
+                  }}
+                  aria-label={isSaved ? '컬렉션에 저장됨' : '컬렉션에 저장'}
+                  aria-pressed={isSaved}
+                  className={`w-9 h-9 flex items-center justify-center border transition-colors cursor-pointer ${
+                    isSaved
+                      ? 'bg-[#141413] border-[#141413] text-[#FBF9F5]'
+                      : 'bg-[#FBF9F5]/92 border-[#D4CEC2] text-[#141413] hover:bg-[#FFFFFF] hover:border-[#141413]'
+                  }`}
+                >
+                  <Bookmark className={`w-4 h-4 ${isSaved ? 'fill-current' : ''}`} />
+                </button>
+              )}
+            </div>
+          )}
         </div>
       ) : (
-        <div className="bg-[#F4F0E8] border border-[#E4DFD5] p-6 flex flex-col justify-between min-h-[210px]">
+        <div className="relative bg-[#F4F0E8] border border-[#E4DFD5] p-5 flex flex-col justify-between min-h-[210px]">
+          {hasActions && (
+            <div className="flex items-center justify-end gap-1.5 mb-3">
+              {onToggleLike && (
+                <button
+                  type="button"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    onToggleLike(artwork.id);
+                  }}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter' || e.key === ' ') {
+                      e.stopPropagation();
+                    }
+                  }}
+                  aria-label={isLiked ? '좋아요 취소' : '작품 좋아요'}
+                  aria-pressed={isLiked}
+                  className={`w-9 h-9 flex items-center justify-center border transition-colors cursor-pointer ${
+                    isLiked
+                      ? 'bg-[#141413] border-[#141413] text-[#FBF9F5]'
+                      : 'bg-[#FFFFFF] border-[#D4CEC2] text-[#141413] hover:border-[#141413]'
+                  }`}
+                >
+                  <Heart className={`w-4 h-4 ${isLiked ? 'fill-current' : ''}`} />
+                </button>
+              )}
+              {onOpenSaveModal && (
+                <button
+                  type="button"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    onOpenSaveModal(artwork);
+                  }}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter' || e.key === ' ') {
+                      e.stopPropagation();
+                    }
+                  }}
+                  aria-label={isSaved ? '컬렉션에 저장됨' : '컬렉션에 저장'}
+                  aria-pressed={isSaved}
+                  className={`w-9 h-9 flex items-center justify-center border transition-colors cursor-pointer ${
+                    isSaved
+                      ? 'bg-[#141413] border-[#141413] text-[#FBF9F5]'
+                      : 'bg-[#FFFFFF] border-[#D4CEC2] text-[#141413] hover:border-[#141413]'
+                  }`}
+                >
+                  <Bookmark className={`w-4 h-4 ${isSaved ? 'fill-current' : ''}`} />
+                </button>
+              )}
+            </div>
+          )}
+
           <div>
             <p className="text-[11px] tracking-widest text-[#6B6861] mb-2">
               {imgFailed ? '이미지 로드 불가' : '이미지 이용 조건 미확인'}
@@ -64,8 +186,8 @@ export const ArtworkCard: React.FC<ArtworkCardProps> = ({
             <p className="text-xs text-[#5C5852] mt-1">{artwork.artistName}</p>
           </div>
 
-          <div className="pt-5 mt-5 border-t border-[#E4DFD5]">
-            <p className="text-xs text-[#6B6861] leading-relaxed mb-3">
+          <div className="pt-4 mt-4 border-t border-[#E4DFD5]">
+            <p className="text-xs text-[#6B6861] leading-relaxed mb-2.5">
               이용 조건이 확인된 작품 이미지만 표시합니다.
             </p>
             {artwork.sourceUrl ? (
@@ -87,10 +209,10 @@ export const ArtworkCard: React.FC<ArtworkCardProps> = ({
       )}
 
       {/* Color Palette Strip (0..1 color_ratio weighted) */}
-      <div className="mt-2.5">
+      <div className="mt-2">
         {artwork.colors.length > 0 ? (
           <div
-            className="flex h-2 w-full overflow-hidden border border-[#E4DFD5]"
+            className="flex h-1.5 w-full overflow-hidden"
             aria-label="추출된 컬러 팔레트"
           >
             {artwork.colors.slice(0, 5).map((color, idx) => (
@@ -112,9 +234,9 @@ export const ArtworkCard: React.FC<ArtworkCardProps> = ({
       {/* Editorial Caption — Original Title & Artist preserved */}
       <div className="mt-2.5 space-y-1">
         {recommendationBreakdown ? (
-          <div className="border border-[#E4DFD5] bg-[#FFFFFF] px-2.5 py-2 mb-1.5 space-y-1">
-            <div className="flex items-center justify-between text-xs">
-              <span className="font-medium text-[#141413]">추천 점수</span>
+          <div className="border-l-2 border-[#141413] pl-2.5 py-0.5 mb-1.5 space-y-0.5">
+            <div className="flex items-center justify-between text-[11px]">
+              <span className="font-medium text-[#141413]">추천 적합도</span>
               <span className="font-mono-tabular font-semibold text-[#1E3A5F]">
                 {recommendationBreakdown.total.toFixed(1)}점
               </span>
@@ -124,6 +246,11 @@ export const ArtworkCard: React.FC<ArtworkCardProps> = ({
               {formatPercent(recommendationBreakdown.emotion)} · 사조{' '}
               {formatPercent(recommendationBreakdown.style)}
             </p>
+            {recommendationBreakdown.reason && (
+              <p className="text-[11px] text-[#5C5852] leading-snug pt-0.5">
+                {recommendationBreakdown.reason}
+              </p>
+            )}
           </div>
         ) : typeof artwork.similarityScore === 'number' ? (
           <p className="font-mono-tabular text-[11px] font-medium text-[#1E3A5F]">
@@ -154,6 +281,12 @@ export const ArtworkCard: React.FC<ArtworkCardProps> = ({
           <p className="text-[11px] text-[#5C5852] tabular-nums pt-0.5">
             주요 감정 {artwork.topEmotion.nameKr} {formatPercent(artwork.topEmotion.ratio)}
           </p>
+        )}
+
+        {extraAction && (
+          <div className="pt-2" onClick={(e) => e.stopPropagation()}>
+            {extraAction}
+          </div>
         )}
       </div>
     </article>

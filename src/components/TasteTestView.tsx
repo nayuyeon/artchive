@@ -1,7 +1,7 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { ArrowLeft, ArrowRight, Check, RotateCcw } from 'lucide-react';
 import type {
-  DemoUser,
+  ArtworkSummary,
   TasteTestResultResponse,
   TasteTestStartResponse,
   TasteTestStep,
@@ -9,9 +9,16 @@ import type {
 import { ArtworkCard } from './ArtworkCard';
 
 interface TasteTestViewProps {
+  likedIds: Set<string>;
+  savedArtworkIds: Set<string>;
+  onToggleLike: (artworkId: string) => void;
+  onOpenSaveModal: (artwork: ArtworkSummary) => void;
+  onOpenAccountModal: () => void;
   onBackToExplore: () => void;
   onSelectArtwork: (id: string) => void;
-  onGoToMyTaste: (demoUser: DemoUser | null) => void;
+  onGoToMyTaste: () => void;
+  onGoToForYou: () => void;
+  onTestCompleted: () => Promise<void>;
 }
 
 function formatScorePct(score: number): string {
@@ -20,9 +27,16 @@ function formatScorePct(score: number): string {
 }
 
 export const TasteTestView: React.FC<TasteTestViewProps> = ({
+  likedIds,
+  savedArtworkIds,
+  onToggleLike,
+  onOpenSaveModal,
+  onOpenAccountModal,
   onBackToExplore,
   onSelectArtwork,
   onGoToMyTaste,
+  onGoToForYou,
+  onTestCompleted,
 }) => {
   const [sessionToken, setSessionToken] = useState<string>('');
   const [steps, setSteps] = useState<TasteTestStep[]>([]);
@@ -36,7 +50,9 @@ export const TasteTestView: React.FC<TasteTestViewProps> = ({
   const [submitError, setSubmitError] = useState<string | null>(null);
   const [result, setResult] = useState<TasteTestResultResponse | null>(null);
 
-  const loadQuestions = useCallback(async () => {
+  const lastShownIdsRef = useRef<string[]>([]);
+
+  const loadQuestions = useCallback(async (excludePrev = false) => {
     setLoading(true);
     setError(null);
     setSubmitError(null);
@@ -45,7 +61,13 @@ export const TasteTestView: React.FC<TasteTestViewProps> = ({
     setCurrentStepIndex(0);
 
     try {
-      const res = await fetch('/api/taste-test/questions');
+      const params = new URLSearchParams();
+      params.set('seed', String(Date.now() % 1000000000));
+      if (excludePrev && lastShownIdsRef.current.length > 0) {
+        params.set('exclude', lastShownIdsRef.current.join(','));
+      }
+
+      const res = await fetch(`/api/taste-test/questions?${params.toString()}`);
       if (!res.ok) {
         const payload = await res.json().catch(() => ({}));
         throw new Error(payload.error || '취향 테스트 작품을 불러오지 못했습니다.');
@@ -54,6 +76,7 @@ export const TasteTestView: React.FC<TasteTestViewProps> = ({
       setSessionToken(data.sessionToken);
       setSteps(data.steps);
       setMinSelections(data.minSelections || 3);
+      lastShownIdsRef.current = data.steps.flatMap((st) => st.artworks.map((a) => a.id));
     } catch (err) {
       setError(
         err instanceof Error ? err.message : '취향 테스트를 시작하는 중 오류가 발생했습니다.'
@@ -64,7 +87,7 @@ export const TasteTestView: React.FC<TasteTestViewProps> = ({
   }, []);
 
   useEffect(() => {
-    loadQuestions();
+    loadQuestions(false);
   }, [loadQuestions]);
 
   const toggleArtworkSelection = (artworkId: string) => {
@@ -89,6 +112,7 @@ export const TasteTestView: React.FC<TasteTestViewProps> = ({
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
+          'X-Requested-With': 'XMLHttpRequest',
           Authorization: `Bearer ${sessionToken}`,
         },
         body: JSON.stringify({ artworkIds: selectedIds }),
@@ -101,11 +125,10 @@ export const TasteTestView: React.FC<TasteTestViewProps> = ({
 
       const data: TasteTestResultResponse = await res.json();
       setResult(data);
+      await onTestCompleted();
       window.scrollTo({ top: 0, behavior: 'auto' });
     } catch (err) {
-      setSubmitError(
-        err instanceof Error ? err.message : '취향 결과 제출에 실패했습니다.'
-      );
+      setSubmitError(err instanceof Error ? err.message : '취향 결과 제출에 실패했습니다.');
     } finally {
       setSubmitting(false);
     }
@@ -126,7 +149,6 @@ export const TasteTestView: React.FC<TasteTestViewProps> = ({
     }
   };
 
-  // Loading state
   if (loading) {
     return (
       <section className="max-w-[1600px] mx-auto px-4 sm:px-8 py-8 sm:py-12">
@@ -134,16 +156,15 @@ export const TasteTestView: React.FC<TasteTestViewProps> = ({
           <div className="h-4 w-48 bg-[#EFEAE0] mb-3" />
           <div className="h-9 w-72 bg-[#EFEAE0]" />
         </div>
-        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-6">
+        <div className="grid grid-cols-2 lg:grid-cols-4 gap-4 sm:gap-6">
           {[1, 2, 3, 4].map((k) => (
-            <div key={k} className="h-80 bg-[#F4F0E8] border border-[#E4DFD5] animate-pulse" />
+            <div key={k} className="h-72 bg-[#F4F0E8] border border-[#E4DFD5] animate-pulse" />
           ))}
         </div>
       </section>
     );
   }
 
-  // Error state
   if (error || steps.length === 0) {
     return (
       <section className="max-w-[1600px] mx-auto px-4 sm:px-8 py-12">
@@ -161,7 +182,7 @@ export const TasteTestView: React.FC<TasteTestViewProps> = ({
           </p>
           <button
             type="button"
-            onClick={loadQuestions}
+            onClick={() => loadQuestions(false)}
             className="px-5 py-2.5 text-xs font-medium bg-[#141413] text-[#FBF9F5] hover:bg-[#2A2927] transition-colors cursor-pointer"
           >
             다시 시도
@@ -172,7 +193,7 @@ export const TasteTestView: React.FC<TasteTestViewProps> = ({
   }
 
   // ============================================================================
-  // Result View
+  // Result Screen
   // ============================================================================
   if (result) {
     return (
@@ -187,21 +208,28 @@ export const TasteTestView: React.FC<TasteTestViewProps> = ({
             <span>작품 탐색으로 돌아가기</span>
           </button>
 
-          <div className="flex flex-wrap items-center gap-3">
+          <div className="flex flex-wrap items-center gap-2.5">
             <button
               type="button"
-              onClick={loadQuestions}
-              className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-medium border border-[#141413] text-[#141413] bg-[#FFFFFF] hover:bg-[#F4F0E8] transition-colors whitespace-nowrap cursor-pointer"
+              onClick={() => loadQuestions(true)}
+              className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-medium border border-[#E4DFD5] text-[#141413] bg-[#FFFFFF] hover:border-[#141413] transition-colors whitespace-nowrap cursor-pointer"
             >
               <RotateCcw className="w-3.5 h-3.5" />
               <span>다시 테스트하기</span>
             </button>
             <button
               type="button"
-              onClick={() => onGoToMyTaste(result.demoUser)}
+              onClick={onGoToMyTaste}
+              className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-medium border border-[#141413] text-[#141413] bg-[#FFFFFF] hover:bg-[#F4F0E8] transition-colors whitespace-nowrap cursor-pointer"
+            >
+              <span>나의 취향 페이지</span>
+            </button>
+            <button
+              type="button"
+              onClick={onGoToForYou}
               className="inline-flex items-center gap-1.5 px-5 py-2 text-xs font-medium bg-[#141413] text-[#FBF9F5] hover:bg-[#2A2927] transition-colors whitespace-nowrap cursor-pointer"
             >
-              <span>나의 취향 페이지로 이동</span>
+              <span>맞춤 추천 더 보기</span>
               <ArrowRight className="w-3.5 h-3.5" />
             </button>
           </div>
@@ -216,31 +244,51 @@ export const TasteTestView: React.FC<TasteTestViewProps> = ({
             나의 미술 취향 리포트
           </h1>
           <p className="text-sm text-[#5C5852] mt-2 max-w-2xl">
-            직접 선택한 {result.selectedArtworks.length}점의 작품을 바탕으로 실제 색감 점유율,
-            감정 분포, 미술 사조 비중을 집계하고 맞춤 추천 작품을 찾았습니다.
+            직접 고르신 {result.selectedArtworks.length}점의 작품이 가진 색감, 감정, 화풍 데이터를
+            집계해 나만의 감상 기준을 정리했습니다.
           </p>
         </div>
 
-        {/* Persistence Notice */}
+        {/* DB Save vs Session-Only Distinction Banner */}
         <div
-          className={`mb-10 border px-4 py-3 text-xs leading-relaxed ${
+          className={`mb-10 border px-5 py-4 flex flex-col sm:flex-row sm:items-center justify-between gap-4 text-xs leading-relaxed ${
             result.savedToDb
               ? 'border-[#141413] bg-[#FFFFFF] text-[#141413]'
-              : 'border-[#8C3B2B] bg-[#FFF8F5] text-[#8C3B2B]'
+              : 'border-[#D4CEC2] bg-[#F4F0E8] text-[#141413]'
           }`}
         >
-          {result.saveNotice}
+          <div>
+            <p className="font-semibold mb-1">
+              {result.savedToDb
+                ? '데이터베이스(TiDB) 저장 완료'
+                : '비인증 시연 세션 결과 (DB 미저장)'}
+            </p>
+            <p className="text-[#5C5852]">{result.saveNotice}</p>
+          </div>
+          {!result.savedToDb && (
+            <button
+              type="button"
+              onClick={onOpenAccountModal}
+              className="px-4 py-2 text-xs font-medium bg-[#141413] text-[#FBF9F5] hover:bg-[#2A2927] whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              개인 DB 계정으로 저장하기
+            </button>
+          )}
         </div>
 
-        {/* 3 Taste Analysis Cards */}
+        {/* 3 Taste Visualizations: Color, Emotion, Art Style */}
         <div className="grid grid-cols-1 lg:grid-cols-3 gap-8 mb-14">
           {/* 1. Color Preference */}
           <div className="border border-[#E4DFD5] bg-[#FFFFFF] p-6 flex flex-col justify-between">
             <div>
               <p className="text-[11px] tracking-widest text-[#6B6861] mb-1">COLOR PREFERENCE</p>
-              <h2 className="font-editorial text-2xl font-semibold text-[#141413] mb-4">
+              <h2 className="font-editorial text-2xl font-semibold text-[#141413] mb-2">
                 색감 취향
               </h2>
+              <p className="text-xs text-[#6B6861] mb-5 leading-relaxed">
+                선택한 작품들에서 추출된 주요 색상 계열이 차지하는 비중입니다. 가장 비율이 높은
+                색감일수록 평소 시선이 자주 머무는 색조입니다.
+              </p>
 
               {result.colorPreferences.length > 0 ? (
                 <>
@@ -268,7 +316,7 @@ export const TasteTestView: React.FC<TasteTestViewProps> = ({
                           <div className="flex items-center justify-between text-xs">
                             <div className="flex items-center gap-2">
                               <span
-                                className="w-3.5 h-3.5 border border-black/15 shrink-0"
+                                className="w-3.5 h-3.5 rounded-full border border-black/15 shrink-0"
                                 style={{ backgroundColor: cp.swatchHex || '#7A766F' }}
                               />
                               <span className="font-medium text-[#141413]">{cp.label}</span>
@@ -295,20 +343,19 @@ export const TasteTestView: React.FC<TasteTestViewProps> = ({
                 <p className="text-xs text-[#6B6861]">집계된 색감 데이터가 없습니다.</p>
               )}
             </div>
-
-            <p className="text-[11px] text-[#6B6861] pt-5 mt-6 border-t border-[#E4DFD5]">
-              선택한 작품들의 <code className="font-mono-tabular">artwork_color</code> 계열 점유율을
-              합산한 비율입니다.
-            </p>
           </div>
 
           {/* 2. Emotion Preference */}
           <div className="border border-[#E4DFD5] bg-[#FFFFFF] p-6 flex flex-col justify-between">
             <div>
               <p className="text-[11px] tracking-widest text-[#6B6861] mb-1">EMOTION PREFERENCE</p>
-              <h2 className="font-editorial text-2xl font-semibold text-[#141413] mb-4">
+              <h2 className="font-editorial text-2xl font-semibold text-[#141413] mb-2">
                 감정 취향
               </h2>
+              <p className="text-xs text-[#6B6861] mb-5 leading-relaxed">
+                다른 감상자들이 이 작품들을 보며 주로 느꼈던 정서 비율의 평균입니다. 어떤 분위기의
+                그림에 끌리는지 보여줍니다.
+              </p>
 
               {result.emotionPreferences.length > 0 ? (
                 <div className="space-y-3">
@@ -342,8 +389,8 @@ export const TasteTestView: React.FC<TasteTestViewProps> = ({
             </div>
 
             <p className="text-[11px] text-[#5C5852] leading-relaxed pt-5 mt-6 border-t border-[#E4DFD5]">
-              감정 취향은 선택한 작품에 대한 ArtEmis 감상자 응답 비율을 바탕으로 추정한 값이며,
-              개인의 심리 상태나 성격을 진단하는 도구가 아닙니다.
+              이 감정 비율은 이용자가 선택한 작품에 대한 ArtEmis 감상자 응답을 바탕으로 추정한
+              값이며, 이용자의 성격이나 실제 심리 상태로 단정하지 않습니다.
             </p>
           </div>
 
@@ -351,9 +398,13 @@ export const TasteTestView: React.FC<TasteTestViewProps> = ({
           <div className="border border-[#E4DFD5] bg-[#FFFFFF] p-6 flex flex-col justify-between">
             <div>
               <p className="text-[11px] tracking-widest text-[#6B6861] mb-1">STYLE PREFERENCE</p>
-              <h2 className="font-editorial text-2xl font-semibold text-[#141413] mb-4">
+              <h2 className="font-editorial text-2xl font-semibold text-[#141413] mb-2">
                 미술 사조 취향
               </h2>
+              <p className="text-xs text-[#6B6861] mb-5 leading-relaxed">
+                마음에 든 작품들이 어느 시대와 표현 방식(인상주의, 사실주의 등)에 속해 있는지
+                비율로 정리했습니다.
+              </p>
 
               {result.stylePreferences.length > 0 ? (
                 <div className="space-y-3.5">
@@ -380,8 +431,7 @@ export const TasteTestView: React.FC<TasteTestViewProps> = ({
             </div>
 
             <p className="text-[11px] text-[#6B6861] pt-5 mt-6 border-t border-[#E4DFD5]">
-              선택한 작품들이 속한 <code className="font-mono-tabular">art_style</code> 분포
-              비중입니다.
+              미술 사조를 잘 몰라도 앞으로 취향에 맞는 작품을 찾는 길잡이로 활용할 수 있습니다.
             </p>
           </div>
         </div>
@@ -392,7 +442,7 @@ export const TasteTestView: React.FC<TasteTestViewProps> = ({
             <div>
               <p className="text-xs tracking-widest text-[#6B6861] mb-1">SELECTED WORKS</p>
               <h2 className="font-editorial text-2xl sm:text-3xl font-semibold text-[#141413]">
-                내가 선택한 작품 모음
+                직접 선택한 작품 목록
               </h2>
             </div>
             <span className="text-xs text-[#6B6861] tabular-nums">
@@ -400,9 +450,17 @@ export const TasteTestView: React.FC<TasteTestViewProps> = ({
             </span>
           </div>
 
-          <div className="columns-1 sm:columns-2 md:columns-3 lg:columns-4 xl:columns-5 gap-6">
+          <div className="columns-2 md:columns-3 lg:columns-4 xl:columns-5 gap-4 sm:gap-6">
             {result.selectedArtworks.map((aw) => (
-              <ArtworkCard key={aw.id} artwork={aw} onSelect={onSelectArtwork} />
+              <ArtworkCard
+                key={aw.id}
+                artwork={aw}
+                onSelect={onSelectArtwork}
+                isLiked={likedIds.has(aw.id)}
+                isSaved={savedArtworkIds.has(aw.id)}
+                onToggleLike={onToggleLike}
+                onOpenSaveModal={onOpenSaveModal}
+              />
             ))}
           </div>
         </div>
@@ -415,11 +473,11 @@ export const TasteTestView: React.FC<TasteTestViewProps> = ({
                 PERSONALIZED RECOMMENDATIONS · TOP 10
               </p>
               <h2 className="font-editorial text-2xl sm:text-3xl font-semibold text-[#141413]">
-                취향 기반 맞춤 추천 작품 TOP 10
+                개인 맞춤 추천 작품 TOP 10
               </h2>
               <p className="text-xs text-[#5C5852] mt-1.5">
-                선택하지 않은 전체 DB 작품 가운데 색감 유사도(50%)·감정 유사도(30%)·미술 사조
-                선호도(20%) 합산 점수 상위 10점입니다.
+                선택하신 작품을 제외하고, 색감(50%)·감정(30%)·사조(20%) 취향 점수가 가장 잘 맞는
+                작품 10점을 추천합니다.
               </p>
             </div>
             <span className="text-xs text-[#5C5852] font-mono-tabular shrink-0">
@@ -428,17 +486,22 @@ export const TasteTestView: React.FC<TasteTestViewProps> = ({
           </div>
 
           {result.recommendations.length > 0 ? (
-            <div className="columns-1 sm:columns-2 md:columns-3 lg:columns-4 xl:columns-5 gap-6">
+            <div className="columns-2 md:columns-3 lg:columns-4 xl:columns-5 gap-4 sm:gap-6">
               {result.recommendations.map((item) => (
                 <ArtworkCard
                   key={item.id}
                   artwork={item}
                   onSelect={onSelectArtwork}
+                  isLiked={likedIds.has(item.id)}
+                  isSaved={savedArtworkIds.has(item.id)}
+                  onToggleLike={onToggleLike}
+                  onOpenSaveModal={onOpenSaveModal}
                   recommendationBreakdown={{
                     total: item.recommendationScore,
                     color: item.colorSimilarity,
                     emotion: item.emotionSimilarity,
                     style: item.stylePreference,
+                    reason: item.recommendationReason,
                   }}
                 />
               ))}
@@ -523,7 +586,7 @@ export const TasteTestView: React.FC<TasteTestViewProps> = ({
       </div>
 
       {/* 4 Artworks Grid (Original Aspect Ratio, No Emotion/Color Analysis Exposed) */}
-      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-6 items-start mb-10">
+      <div className="grid grid-cols-2 lg:grid-cols-4 gap-4 sm:gap-6 items-start mb-10">
         {currentStep.artworks.map((art) => {
           const isSelected = selectedIds.includes(art.id);
           return (
@@ -542,13 +605,13 @@ export const TasteTestView: React.FC<TasteTestViewProps> = ({
                 <img
                   src={art.imageUrl}
                   alt={`${art.title} — ${art.artistName}`}
+                  referrerPolicy="no-referrer"
                   loading="lazy"
                   className="w-full h-auto block transition-opacity duration-200 group-hover:opacity-95"
                 />
 
-                {/* Minimalist Selection Corner Marker */}
                 <div
-                  className={`absolute top-3 right-3 w-7 h-7 border flex items-center justify-center transition-colors ${
+                  className={`absolute top-2.5 right-2.5 w-7 h-7 border flex items-center justify-center transition-colors ${
                     isSelected
                       ? 'bg-[#141413] border-[#141413] text-[#FBF9F5]'
                       : 'bg-[#FBF9F5]/90 border-[#141413]/40 text-transparent group-hover:border-[#141413]'
@@ -559,8 +622,8 @@ export const TasteTestView: React.FC<TasteTestViewProps> = ({
                 </div>
               </div>
 
-              <div className="p-4 border-t border-[#E4DFD5]/80">
-                <h2 className="font-editorial text-[16px] leading-snug font-medium text-[#141413]">
+              <div className="p-3 sm:p-4 border-t border-[#E4DFD5]/80">
+                <h2 className="font-editorial text-sm sm:text-[16px] leading-snug font-medium text-[#141413]">
                   {art.title}
                 </h2>
                 <p className="text-xs text-[#5C5852] mt-1">

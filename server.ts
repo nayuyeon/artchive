@@ -1,91 +1,204 @@
 import 'dotenv/config';
 import crypto from 'crypto';
-import express from 'express';
+import express, { type Request, type Response } from 'express';
 import http from 'http';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import {
+  addArtworkToDbCollection,
+  artworkExists,
   checkHealth,
+  computeTasteTestForGuest,
+  createDbCollection,
+  deleteDbCollection,
   getArtworkDetail,
-  getDemoUsers,
+  getDbUserArchive,
+  getDbUserLikedIds,
+  getDbUserRecommendations,
+  getDbUserRecord,
+  getDbUserTaste,
   getEnvStatus,
   getFilters,
+  getGuestArchive,
+  getGuestUserRecommendations,
+  getGuestUserTaste,
   getTasteTestSteps,
-  getUserArchive,
-  getUserRecommendations,
-  getUserTaste,
-  isReadableDemoUserId,
+  migrateGuestDataToDbUser,
   queryArtworks,
-  submitTasteTest,
+  registerDbUser,
+  removeArtworkFromDbCollection,
+  setDbUserLike,
+  submitTasteTestForDbUser,
+  updateDbCollection,
+  validateExistingArtworkIds,
 } from './server/db.ts';
+import {
+  createGuestSessionRecord,
+  findAuthCredentialByEmail,
+  getOrCreateGuestSession,
+  hashPasscode,
+  issueTasteTestToken,
+  saveAuthCredential,
+  saveGuestSession,
+  signSessionToken,
+  verifyPasscode,
+  verifySessionToken,
+  verifyTasteTestToken,
+  type VerifiedSession,
+} from './server/sessionStore.ts';
+import type { CollectionBrief, MeStateResponse } from './src/types/artchive.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
-const ONBOARDING_TOKEN_SECRET =
-  process.env.SESSION_SECRET && process.env.SESSION_SECRET.length >= 16
-    ? process.env.SESSION_SECRET
-    : crypto.randomBytes(32).toString('hex');
+const SESSION_COOKIE_NAME = 'artchive_sid';
+const COOKIE_MAX_AGE_SECONDS = 7 * 24 * 60 * 60;
 
-function issueOnboardingToken(): string {
-  const payload = Buffer.from(
-    JSON.stringify({
-      purpose: 'onboarding_taste_test',
-      iat: Date.now(),
-      exp: Date.now() + 2 * 60 * 60 * 1000,
-      nonce: crypto.randomBytes(8).toString('hex'),
-    })
-  ).toString('base64url');
-  const sig = crypto
-    .createHmac('sha256', ONBOARDING_TOKEN_SECRET)
-    .update(payload)
-    .digest('base64url');
-  return `${payload}.${sig}`;
+function parseCookies(rawCookieHeader: string | undefined): Record<string, string> {
+  const out: Record<string, string> = {};
+  if (!rawCookieHeader) return out;
+  for (const part of rawCookieHeader.split(';')) {
+    const eq = part.indexOf('=');
+    if (eq <= 0) continue;
+    const key = part.slice(0, eq).trim();
+    const val = part.slice(eq + 1).trim();
+    if (key) {
+      try {
+        out[key] = decodeURIComponent(val);
+      } catch {
+        out[key] = val;
+      }
+    }
+  }
+  return out;
 }
 
-function verifyOnboardingToken(authHeader: string | undefined): boolean {
-  if (!authHeader || !authHeader.startsWith('Bearer ')) return false;
-  const token = authHeader.slice('Bearer '.length).trim();
-  const dotIdx = token.indexOf('.');
-  if (dotIdx <= 0) return false;
-  const payload = token.slice(0, dotIdx);
-  const sig = token.slice(dotIdx + 1);
-  if (!payload || !sig) return false;
+function isHttpsRequest(req: Request): boolean {
+  const proto = String(req.headers['x-forwarded-proto'] || '').toLowerCase();
+  return req.secure || proto.split(',')[0].trim() === 'https';
+}
 
-  const expectedSig = crypto
-    .createHmac('sha256', ONBOARDING_TOKEN_SECRET)
-    .update(payload)
-    .digest('base64url');
+function setSessionCookie(req: Request, res: Response, session: VerifiedSession): void {
+  const signed = signSessionToken(session);
+  const https = isHttpsRequest(req);
+  const parts = [
+    `${SESSION_COOKIE_NAME}=${encodeURIComponent(signed)}`,
+    'Path=/',
+    `Max-Age=${COOKIE_MAX_AGE_SECONDS}`,
+    'HttpOnly',
+  ];
+  if (https) {
+    parts.push('Secure', 'SameSite=None', 'Partitioned');
+  } else {
+    parts.push('SameSite=Lax');
+  }
+  res.setHeader('Set-Cookie', parts.join('; '));
+}
 
-  const sigBuf = Buffer.from(sig);
-  const expBuf = Buffer.from(expectedSig);
-  if (sigBuf.length !== expBuf.length || !crypto.timingSafeEqual(sigBuf, expBuf)) {
-    return false;
+function verifySameOriginAndCsrf(req: Request): boolean {
+  const origin = req.headers.origin;
+  const expectedHost = String(req.headers['x-forwarded-host'] || req.headers.host || '').toLowerCase();
+  if (origin && expectedHost) {
+    try {
+      const originHost = new URL(origin).host.toLowerCase();
+      if (originHost !== expectedHost) {
+        return false;
+      }
+    } catch {
+      return false;
+    }
+  }
+  const hasXhr = req.headers['x-requested-with'] === 'XMLHttpRequest';
+  const hasBearer =
+    typeof req.headers.authorization === 'string' &&
+    req.headers.authorization.startsWith('Bearer ');
+  return hasXhr || hasBearer;
+}
+
+async function resolveCallerSession(
+  req: Request,
+  res: Response,
+  autoCreateGuest: boolean
+): Promise<VerifiedSession | null> {
+  const cookies = parseCookies(req.headers.cookie);
+  const cookieToken = cookies[SESSION_COOKIE_NAME];
+  const parsed = verifySessionToken(cookieToken);
+
+  if (parsed) {
+    if (parsed.mode === 'user') {
+      const dbUser = await getDbUserRecord(parsed.userId);
+      if (dbUser) {
+        return parsed;
+      }
+    } else {
+      getOrCreateGuestSession(parsed.sid);
+      return parsed;
+    }
   }
 
-  try {
-    const parsed = JSON.parse(Buffer.from(payload, 'base64url').toString('utf8')) as {
-      purpose?: string;
-      exp?: number;
+  if (!autoCreateGuest) return null;
+
+  const guest = createGuestSessionRecord();
+  const session: VerifiedSession = {
+    mode: 'guest',
+    sid: guest.sessionId,
+    userId: null,
+  };
+  setSessionCookie(req, res, session);
+  return session;
+}
+
+async function buildMeState(session: VerifiedSession): Promise<MeStateResponse> {
+  if (session.mode === 'user') {
+    const [record, likedIds, archive] = await Promise.all([
+      getDbUserRecord(session.userId),
+      getDbUserLikedIds(session.userId),
+      getDbUserArchive(session.userId),
+    ]);
+    if (!record) {
+      throw new Error('이용자 계정을 찾을 수 없습니다.');
+    }
+    const collections: CollectionBrief[] = archive.collections.map((c) => ({
+      id: c.id,
+      name: c.name,
+      description: c.description,
+      artworkCount: c.artworkCount,
+      artworkIds: c.artworks.map((a) => a.id),
+      coverImages: c.coverImages,
+    }));
+    return {
+      mode: 'user',
+      user: record.user,
+      email: record.email,
+      savedToDb: true,
+      persistenceNotice: `인증된 계정(${record.user.username})으로 TiDB에 저장됩니다.`,
+      hasCompletedTasteTest: likedIds.length >= 3,
+      likedArtworkIds: likedIds,
+      collections,
     };
-    return (
-      parsed.purpose === 'onboarding_taste_test' &&
-      typeof parsed.exp === 'number' &&
-      Date.now() <= parsed.exp
-    );
-  } catch {
-    return false;
   }
-}
 
-async function resolveReadableDemoUserId(raw: string | undefined): Promise<number | null> {
-  if (!raw) return null;
-  const parsed = Number.parseInt(raw.trim(), 10);
-  if (!Number.isInteger(parsed) || parsed <= 0) {
-    return null;
-  }
-  const readable = await isReadableDemoUserId(parsed);
-  return readable ? parsed : null;
+  const guest = getOrCreateGuestSession(session.sid);
+  const archive = await getGuestArchive(guest.collections);
+  const collections: CollectionBrief[] = archive.collections.map((c) => ({
+    id: c.id,
+    name: c.name,
+    description: c.description,
+    artworkCount: c.artworkCount,
+    artworkIds: c.artworks.map((a) => a.id),
+    coverImages: c.coverImages,
+  }));
+  return {
+    mode: 'guest',
+    user: archive.user,
+    email: null,
+    savedToDb: false,
+    persistenceNotice:
+      '비인증 시연용 세션으로 동작 중입니다. 취향과 컬렉션은 현재 세션에 유지되며 TiDB에는 저장되지 않습니다.',
+    hasCompletedTasteTest: guest.hasCompletedTasteTest || guest.likedArtworkIds.length >= 3,
+    likedArtworkIds: guest.likedArtworkIds,
+    collections,
+  };
 }
 
 async function startServer() {
@@ -94,13 +207,15 @@ async function startServer() {
   const port = 3000;
 
   app.disable('x-powered-by');
-  app.use(express.json());
+  app.use(express.json({ limit: '256kb' }));
 
+  // Health & DB Diagnostics
   app.get('/api/health', async (_req, res) => {
     const health = await checkHealth();
     res.json(health);
   });
 
+  // Public Catalog Endpoints (Read-Only)
   app.get('/api/filters', async (_req, res) => {
     const env = getEnvStatus();
     if (!env.configured) {
@@ -149,7 +264,7 @@ async function startServer() {
           ? req.query.colorFamily.trim().slice(0, 32)
           : undefined;
       const pageRaw = typeof req.query.page === 'string' ? Number.parseInt(req.query.page, 10) : 1;
-      const limitRaw = typeof req.query.limit === 'string' ? Number.parseInt(req.query.limit, 10) : 24;
+      const limitRaw = typeof req.query.limit === 'string' ? Number.parseInt(req.query.limit, 10) : 25;
 
       const result = await queryArtworks({
         q,
@@ -159,7 +274,7 @@ async function startServer() {
         emotionMinRatio,
         colorFamily,
         page: Number.isFinite(pageRaw) ? pageRaw : 1,
-        limit: Number.isFinite(limitRaw) ? limitRaw : 24,
+        limit: Number.isFinite(limitRaw) ? limitRaw : 25,
       });
       res.json(result);
     } catch (err) {
@@ -192,94 +307,678 @@ async function startServer() {
     }
   });
 
-  app.get('/api/users', async (_req, res) => {
+  // Session & Authentication Routes
+  app.get('/api/me/state', async (req, res) => {
     const env = getEnvStatus();
     if (!env.configured) {
       res.status(503).json({ error: 'TiDB Cloud 연결 정보가 설정되지 않았습니다.' });
       return;
     }
     try {
-      const users = await getDemoUsers();
-      res.json({ users });
+      const session = await resolveCallerSession(req, res, true);
+      if (!session) {
+        res.status(500).json({ error: '세션을 초기화할 수 없습니다.' });
+        return;
+      }
+      const state = await buildMeState(session);
+      res.json(state);
     } catch (err) {
-      console.error('[/api/users] error:', err);
-      res.status(500).json({ error: '시연용 이용자 목록을 불러오는 중 오류가 발생했습니다.' });
+      console.error('[/api/me/state] error:', err);
+      res.status(500).json({ error: '이용자 세션 상태를 불러오는 중 오류가 발생했습니다.' });
     }
   });
 
-  app.get('/api/users/:userId/taste', async (req, res) => {
+  app.post('/api/auth/register', async (req, res) => {
+    if (!verifySameOriginAndCsrf(req)) {
+      res.status(403).json({ error: '요청 출처가 확인되지 않았습니다.' });
+      return;
+    }
     const env = getEnvStatus();
     if (!env.configured) {
       res.status(503).json({ error: 'TiDB Cloud 연결 정보가 설정되지 않았습니다.' });
       return;
     }
-    const userId = await resolveReadableDemoUserId(req.params.userId);
-    if (userId === null) {
-      res.status(400).json({ error: '허용된 시연용 이용자만 조회할 수 있습니다.' });
+
+    const nickname = typeof req.body?.nickname === 'string' ? req.body.nickname.trim() : '';
+    const email = typeof req.body?.email === 'string' ? req.body.email.trim().toLowerCase() : '';
+    const passcode = typeof req.body?.passcode === 'string' ? req.body.passcode : '';
+    const migrateGuestData = req.body?.migrateGuestData !== false;
+
+    if (nickname.length < 2 || nickname.length > 40) {
+      res.status(400).json({ error: '닉네임은 2~40자 이내로 입력해 주세요.' });
+      return;
+    }
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) || email.length > 120) {
+      res.status(400).json({ error: '유효한 이메일 주소를 입력해 주세요.' });
+      return;
+    }
+    if (passcode.length < 6 || passcode.length > 72) {
+      res.status(400).json({ error: '비밀번호는 6~72자 이내로 입력해 주세요.' });
+      return;
+    }
+
+    try {
+      const currentSession = await resolveCallerSession(req, res, false);
+      const reg = await registerDbUser(nickname, email);
+      if (!reg.ok) {
+        if (reg.reason === 'EMAIL_EXISTS') {
+          res.status(409).json({ error: '이미 등록된 이메일 주소입니다. 로그인해 주세요.' });
+          return;
+        }
+        res.status(403).json({
+          error:
+            '현재 데이터베이스 계정에 쓰기 권한이 없어 DB 계정을 생성할 수 없습니다. 시연 세션으로 계속 이용해 주세요.',
+        });
+        return;
+      }
+
+      const userId = reg.userId!;
+      const { salt, passwordHash } = hashPasscode(passcode);
+      saveAuthCredential({
+        userId,
+        email,
+        nickname,
+        salt,
+        passwordHash,
+        createdAt: Date.now(),
+      });
+
+      if (migrateGuestData && currentSession?.mode === 'guest') {
+        const guest = getOrCreateGuestSession(currentSession.sid);
+        if (guest.likedArtworkIds.length > 0 || guest.collections.length > 0) {
+          await migrateGuestDataToDbUser(userId, guest.likedArtworkIds, guest.collections);
+        }
+      }
+
+      const nextSession: VerifiedSession = {
+        mode: 'user',
+        sid: `user_${userId}_${crypto.randomUUID()}`,
+        userId,
+      };
+      setSessionCookie(req, res, nextSession);
+      const state = await buildMeState(nextSession);
+      res.status(201).json({ ok: true, state });
+    } catch (err) {
+      console.error('[/api/auth/register] error:', err);
+      res.status(500).json({ error: '개인 계정 등록 중 오류가 발생했습니다.' });
+    }
+  });
+
+  app.post('/api/auth/login', async (req, res) => {
+    if (!verifySameOriginAndCsrf(req)) {
+      res.status(403).json({ error: '요청 출처가 확인되지 않았습니다.' });
+      return;
+    }
+    const env = getEnvStatus();
+    if (!env.configured) {
+      res.status(503).json({ error: 'TiDB Cloud 연결 정보가 설정되지 않았습니다.' });
+      return;
+    }
+
+    const email = typeof req.body?.email === 'string' ? req.body.email.trim().toLowerCase() : '';
+    const passcode = typeof req.body?.passcode === 'string' ? req.body.passcode : '';
+    if (!email || !passcode) {
+      res.status(400).json({ error: '이메일과 비밀번호를 모두 입력해 주세요.' });
+      return;
+    }
+
+    try {
+      const cred = findAuthCredentialByEmail(email);
+      if (!cred || !verifyPasscode(passcode, cred.salt, cred.passwordHash)) {
+        res.status(401).json({ error: '이메일 또는 비밀번호가 일치하지 않습니다.' });
+        return;
+      }
+
+      const record = await getDbUserRecord(cred.userId);
+      if (!record) {
+        res.status(401).json({ error: '계정 정보를 찾을 수 없습니다.' });
+        return;
+      }
+
+      const nextSession: VerifiedSession = {
+        mode: 'user',
+        sid: `user_${cred.userId}_${crypto.randomUUID()}`,
+        userId: cred.userId,
+      };
+      setSessionCookie(req, res, nextSession);
+      const state = await buildMeState(nextSession);
+      res.json({ ok: true, state });
+    } catch (err) {
+      console.error('[/api/auth/login] error:', err);
+      res.status(500).json({ error: '로그인 처리 중 오류가 발생했습니다.' });
+    }
+  });
+
+  app.post('/api/auth/logout', async (req, res) => {
+    if (!verifySameOriginAndCsrf(req)) {
+      res.status(403).json({ error: '요청 출처가 확인되지 않았습니다.' });
       return;
     }
     try {
-      const taste = await getUserTaste(userId);
+      const guest = createGuestSessionRecord();
+      const nextSession: VerifiedSession = {
+        mode: 'guest',
+        sid: guest.sessionId,
+        userId: null,
+      };
+      setSessionCookie(req, res, nextSession);
+      const state = await buildMeState(nextSession);
+      res.json({ ok: true, state });
+    } catch (err) {
+      console.error('[/api/auth/logout] error:', err);
+      res.status(500).json({ error: '로그아웃 처리 중 오류가 발생했습니다.' });
+    }
+  });
+
+  // Strict Cross-User Isolation on legacy /api/users/:userId/* paths
+  app.get('/api/users/:userId/taste', async (req, res) => {
+    const session = await resolveCallerSession(req, res, false);
+    if (!session || session.mode !== 'user') {
+      res.status(401).json({ error: '인증된 이용자만 조회할 수 있습니다.' });
+      return;
+    }
+    const targetId = Number.parseInt(req.params.userId, 10);
+    if (!Number.isInteger(targetId) || targetId !== session.userId) {
+      res.status(403).json({ error: '다른 이용자의 취향 데이터에는 접근할 수 없습니다.' });
+      return;
+    }
+    try {
+      const taste = await getDbUserTaste(session.userId);
       res.json(taste);
     } catch (err) {
       console.error('[/api/users/:userId/taste] error:', err);
-      res.status(500).json({ error: '이용자 취향 데이터를 조회하는 중 오류가 발생했습니다.' });
+      res.status(500).json({ error: '취향 데이터를 조회하는 중 오류가 발생했습니다.' });
     }
   });
 
   app.get('/api/users/:userId/recommendations', async (req, res) => {
-    const env = getEnvStatus();
-    if (!env.configured) {
-      res.status(503).json({ error: 'TiDB Cloud 연결 정보가 설정되지 않았습니다.' });
+    const session = await resolveCallerSession(req, res, false);
+    if (!session || session.mode !== 'user') {
+      res.status(401).json({ error: '인증된 이용자만 조회할 수 있습니다.' });
       return;
     }
-    const userId = await resolveReadableDemoUserId(req.params.userId);
-    if (userId === null) {
-      res.status(400).json({ error: '허용된 시연용 이용자만 조회할 수 있습니다.' });
+    const targetId = Number.parseInt(req.params.userId, 10);
+    if (!Number.isInteger(targetId) || targetId !== session.userId) {
+      res.status(403).json({ error: '다른 이용자의 추천 데이터에는 접근할 수 없습니다.' });
       return;
     }
     const limitRaw = typeof req.query.limit === 'string' ? Number.parseInt(req.query.limit, 10) : 30;
     try {
-      const result = await getUserRecommendations(
-        userId,
+      const result = await getDbUserRecommendations(
+        session.userId,
         Number.isFinite(limitRaw) ? limitRaw : 30
       );
       res.json(result);
     } catch (err) {
       console.error('[/api/users/:userId/recommendations] error:', err);
-      res.status(500).json({ error: '맞춤 추천 작품을 계산하는 중 오류가 발생했습니다.' });
+      res.status(500).json({ error: '맞춤 추천을 계산하는 중 오류가 발생했습니다.' });
     }
   });
 
   app.get('/api/users/:userId/archive', async (req, res) => {
-    const env = getEnvStatus();
-    if (!env.configured) {
-      res.status(503).json({ error: 'TiDB Cloud 연결 정보가 설정되지 않았습니다.' });
+    const session = await resolveCallerSession(req, res, false);
+    if (!session || session.mode !== 'user') {
+      res.status(401).json({ error: '인증된 이용자만 조회할 수 있습니다.' });
       return;
     }
-    const userId = await resolveReadableDemoUserId(req.params.userId);
-    if (userId === null) {
-      res.status(400).json({ error: '허용된 시연용 이용자만 조회할 수 있습니다.' });
+    const targetId = Number.parseInt(req.params.userId, 10);
+    if (!Number.isInteger(targetId) || targetId !== session.userId) {
+      res.status(403).json({ error: '다른 이용자의 컬렉션에는 접근할 수 없습니다.' });
       return;
     }
     try {
-      const archive = await getUserArchive(userId);
+      const archive = await getDbUserArchive(session.userId);
       res.json(archive);
     } catch (err) {
       console.error('[/api/users/:userId/archive] error:', err);
-      res.status(500).json({ error: '컬렉션 아카이브를 불러오는 중 오류가 발생했습니다.' });
+      res.status(500).json({ error: '아카이브를 불러오는 중 오류가 발생했습니다.' });
     }
   });
 
-  app.get('/api/taste-test/questions', async (_req, res) => {
+  // Scoped /api/me/* Endpoints (Strict Per-Session / Per-User Isolation)
+  app.get('/api/me/taste', async (req, res) => {
     const env = getEnvStatus();
     if (!env.configured) {
       res.status(503).json({ error: 'TiDB Cloud 연결 정보가 설정되지 않았습니다.' });
       return;
     }
     try {
-      const steps = await getTasteTestSteps();
-      const sessionToken = issueOnboardingToken();
+      const session = await resolveCallerSession(req, res, true);
+      if (!session) {
+        res.status(401).json({ error: '유효한 세션을 확인할 수 없습니다.' });
+        return;
+      }
+      if (session.mode === 'user') {
+        const taste = await getDbUserTaste(session.userId);
+        res.json(taste);
+      } else {
+        const guest = getOrCreateGuestSession(session.sid);
+        const taste = await getGuestUserTaste(guest.likedArtworkIds);
+        res.json(taste);
+      }
+    } catch (err) {
+      console.error('[/api/me/taste] error:', err);
+      res.status(500).json({ error: '나의 취향을 불러오는 중 오류가 발생했습니다.' });
+    }
+  });
+
+  app.get('/api/me/recommendations', async (req, res) => {
+    const env = getEnvStatus();
+    if (!env.configured) {
+      res.status(503).json({ error: 'TiDB Cloud 연결 정보가 설정되지 않았습니다.' });
+      return;
+    }
+    const limitRaw = typeof req.query.limit === 'string' ? Number.parseInt(req.query.limit, 10) : 30;
+    const limit = Number.isFinite(limitRaw) ? limitRaw : 30;
+    try {
+      const session = await resolveCallerSession(req, res, true);
+      if (!session) {
+        res.status(401).json({ error: '유효한 세션을 확인할 수 없습니다.' });
+        return;
+      }
+      if (session.mode === 'user') {
+        const recs = await getDbUserRecommendations(session.userId, limit);
+        res.json(recs);
+      } else {
+        const guest = getOrCreateGuestSession(session.sid);
+        const recs = await getGuestUserRecommendations(guest.likedArtworkIds, limit);
+        res.json(recs);
+      }
+    } catch (err) {
+      console.error('[/api/me/recommendations] error:', err);
+      res.status(500).json({ error: '맞춤 추천을 계산하는 중 오류가 발생했습니다.' });
+    }
+  });
+
+  app.get('/api/me/archive', async (req, res) => {
+    const env = getEnvStatus();
+    if (!env.configured) {
+      res.status(503).json({ error: 'TiDB Cloud 연결 정보가 설정되지 않았습니다.' });
+      return;
+    }
+    try {
+      const session = await resolveCallerSession(req, res, true);
+      if (!session) {
+        res.status(401).json({ error: '유효한 세션을 확인할 수 없습니다.' });
+        return;
+      }
+      if (session.mode === 'user') {
+        const archive = await getDbUserArchive(session.userId);
+        res.json(archive);
+      } else {
+        const guest = getOrCreateGuestSession(session.sid);
+        const archive = await getGuestArchive(guest.collections);
+        res.json(archive);
+      }
+    } catch (err) {
+      console.error('[/api/me/archive] error:', err);
+      res.status(500).json({ error: '아카이브를 불러오는 중 오류가 발생했습니다.' });
+    }
+  });
+
+  // Likes (Heart Button)
+  app.put('/api/me/likes/:artworkId', async (req, res) => {
+    if (!verifySameOriginAndCsrf(req)) {
+      res.status(403).json({ error: '요청 출처가 확인되지 않았습니다.' });
+      return;
+    }
+    const artworkId = req.params.artworkId?.trim();
+    if (!artworkId || artworkId.length > 64) {
+      res.status(400).json({ error: '유효하지 않은 작품 ID입니다.' });
+      return;
+    }
+    try {
+      const exists = await artworkExists(artworkId);
+      if (!exists) {
+        res.status(404).json({ error: '존재하지 않는 작품입니다.' });
+        return;
+      }
+      const session = await resolveCallerSession(req, res, true);
+      if (!session) {
+        res.status(401).json({ error: '세션을 확인할 수 없습니다.' });
+        return;
+      }
+
+      if (session.mode === 'user') {
+        const dbRes = await setDbUserLike(session.userId, artworkId, true);
+        const state = await buildMeState(session);
+        res.json({ ok: true, liked: true, savedToDb: dbRes.savedToDb, state });
+        return;
+      }
+
+      const guest = getOrCreateGuestSession(session.sid);
+      if (!guest.likedArtworkIds.includes(artworkId)) {
+        guest.likedArtworkIds.push(artworkId);
+        saveGuestSession(guest);
+      }
+      const state = await buildMeState(session);
+      res.json({ ok: true, liked: true, savedToDb: false, state });
+    } catch (err) {
+      console.error('[PUT /api/me/likes/:artworkId] error:', err);
+      res.status(500).json({ error: '좋아요 상태를 저장하지 못했습니다.' });
+    }
+  });
+
+  app.delete('/api/me/likes/:artworkId', async (req, res) => {
+    if (!verifySameOriginAndCsrf(req)) {
+      res.status(403).json({ error: '요청 출처가 확인되지 않았습니다.' });
+      return;
+    }
+    const artworkId = req.params.artworkId?.trim();
+    if (!artworkId || artworkId.length > 64) {
+      res.status(400).json({ error: '유효하지 않은 작품 ID입니다.' });
+      return;
+    }
+    try {
+      const session = await resolveCallerSession(req, res, true);
+      if (!session) {
+        res.status(401).json({ error: '세션을 확인할 수 없습니다.' });
+        return;
+      }
+
+      if (session.mode === 'user') {
+        const dbRes = await setDbUserLike(session.userId, artworkId, false);
+        const state = await buildMeState(session);
+        res.json({ ok: true, liked: false, savedToDb: dbRes.savedToDb, state });
+        return;
+      }
+
+      const guest = getOrCreateGuestSession(session.sid);
+      guest.likedArtworkIds = guest.likedArtworkIds.filter((id) => id !== artworkId);
+      saveGuestSession(guest);
+      const state = await buildMeState(session);
+      res.json({ ok: true, liked: false, savedToDb: false, state });
+    } catch (err) {
+      console.error('[DELETE /api/me/likes/:artworkId] error:', err);
+      res.status(500).json({ error: '좋아요 취소에 실패했습니다.' });
+    }
+  });
+
+  // Personal Collections (Create, Update, Delete, Save Artwork, Remove Artwork)
+  app.post('/api/me/collections', async (req, res) => {
+    if (!verifySameOriginAndCsrf(req)) {
+      res.status(403).json({ error: '요청 출처가 확인되지 않았습니다.' });
+      return;
+    }
+    const name = typeof req.body?.name === 'string' ? req.body.name.trim() : '';
+    const descRaw = typeof req.body?.description === 'string' ? req.body.description.trim() : '';
+    const description = descRaw ? descRaw.slice(0, 300) : null;
+    if (!name || name.length > 80) {
+      res.status(400).json({ error: '컬렉션 이름은 1~80자 이내로 입력해 주세요.' });
+      return;
+    }
+
+    try {
+      const session = await resolveCallerSession(req, res, true);
+      if (!session) {
+        res.status(401).json({ error: '세션을 확인할 수 없습니다.' });
+        return;
+      }
+
+      if (session.mode === 'user') {
+        const created = await createDbCollection(session.userId, name, description);
+        const state = await buildMeState(session);
+        res.status(201).json({
+          ok: true,
+          savedToDb: created.savedToDb,
+          collectionId: created.collectionId,
+          state,
+        });
+        return;
+      }
+
+      const guest = getOrCreateGuestSession(session.sid);
+      const collectionId = `gcol_${crypto.randomUUID().slice(0, 10)}`;
+      guest.collections.push({
+        id: collectionId,
+        name,
+        description,
+        artworkIds: [],
+        createdAt: Date.now(),
+      });
+      saveGuestSession(guest);
+      const state = await buildMeState(session);
+      res.status(201).json({ ok: true, savedToDb: false, collectionId, state });
+    } catch (err) {
+      console.error('[POST /api/me/collections] error:', err);
+      res.status(500).json({ error: '컬렉션 생성에 실패했습니다.' });
+    }
+  });
+
+  app.patch('/api/me/collections/:collectionId', async (req, res) => {
+    if (!verifySameOriginAndCsrf(req)) {
+      res.status(403).json({ error: '요청 출처가 확인되지 않았습니다.' });
+      return;
+    }
+    const collectionId = req.params.collectionId?.trim();
+    const name = typeof req.body?.name === 'string' ? req.body.name.trim() : '';
+    const descRaw = typeof req.body?.description === 'string' ? req.body.description.trim() : '';
+    const description = descRaw ? descRaw.slice(0, 300) : null;
+    if (!collectionId || collectionId.length > 64) {
+      res.status(400).json({ error: '유효하지 않은 컬렉션 ID입니다.' });
+      return;
+    }
+    if (!name || name.length > 80) {
+      res.status(400).json({ error: '컬렉션 이름은 1~80자 이내로 입력해 주세요.' });
+      return;
+    }
+
+    try {
+      const session = await resolveCallerSession(req, res, true);
+      if (!session) {
+        res.status(401).json({ error: '세션을 확인할 수 없습니다.' });
+        return;
+      }
+
+      if (session.mode === 'user') {
+        const updated = await updateDbCollection(session.userId, collectionId, name, description);
+        if (!updated.found) {
+          res.status(404).json({ error: '수정할 컬렉션을 찾을 수 없습니다.' });
+          return;
+        }
+        const state = await buildMeState(session);
+        res.json({ ok: true, savedToDb: updated.savedToDb, state });
+        return;
+      }
+
+      const guest = getOrCreateGuestSession(session.sid);
+      const target = guest.collections.find((c) => c.id === collectionId);
+      if (!target) {
+        res.status(404).json({ error: '수정할 컬렉션을 찾을 수 없습니다.' });
+        return;
+      }
+      target.name = name;
+      target.description = description;
+      saveGuestSession(guest);
+      const state = await buildMeState(session);
+      res.json({ ok: true, savedToDb: false, state });
+    } catch (err) {
+      console.error('[PATCH /api/me/collections/:collectionId] error:', err);
+      res.status(500).json({ error: '컬렉션 수정에 실패했습니다.' });
+    }
+  });
+
+  app.delete('/api/me/collections/:collectionId', async (req, res) => {
+    if (!verifySameOriginAndCsrf(req)) {
+      res.status(403).json({ error: '요청 출처가 확인되지 않았습니다.' });
+      return;
+    }
+    const collectionId = req.params.collectionId?.trim();
+    if (!collectionId || collectionId.length > 64) {
+      res.status(400).json({ error: '유효하지 않은 컬렉션 ID입니다.' });
+      return;
+    }
+
+    try {
+      const session = await resolveCallerSession(req, res, true);
+      if (!session) {
+        res.status(401).json({ error: '세션을 확인할 수 없습니다.' });
+        return;
+      }
+
+      if (session.mode === 'user') {
+        const deleted = await deleteDbCollection(session.userId, collectionId);
+        if (!deleted.found) {
+          res.status(404).json({ error: '삭제할 컬렉션을 찾을 수 없습니다.' });
+          return;
+        }
+        const state = await buildMeState(session);
+        res.json({ ok: true, savedToDb: deleted.savedToDb, state });
+        return;
+      }
+
+      const guest = getOrCreateGuestSession(session.sid);
+      const idx = guest.collections.findIndex((c) => c.id === collectionId);
+      if (idx === -1) {
+        res.status(404).json({ error: '삭제할 컬렉션을 찾을 수 없습니다.' });
+        return;
+      }
+      guest.collections.splice(idx, 1);
+      saveGuestSession(guest);
+      const state = await buildMeState(session);
+      res.json({ ok: true, savedToDb: false, state });
+    } catch (err) {
+      console.error('[DELETE /api/me/collections/:collectionId] error:', err);
+      res.status(500).json({ error: '컬렉션 삭제에 실패했습니다.' });
+    }
+  });
+
+  app.put('/api/me/collections/:collectionId/artworks/:artworkId', async (req, res) => {
+    if (!verifySameOriginAndCsrf(req)) {
+      res.status(403).json({ error: '요청 출처가 확인되지 않았습니다.' });
+      return;
+    }
+    const collectionId = req.params.collectionId?.trim();
+    const artworkId = req.params.artworkId?.trim();
+    if (!collectionId || collectionId.length > 64 || !artworkId || artworkId.length > 64) {
+      res.status(400).json({ error: '유효하지 않은 컬렉션 또는 작품 ID입니다.' });
+      return;
+    }
+
+    try {
+      const exists = await artworkExists(artworkId);
+      if (!exists) {
+        res.status(404).json({ error: '존재하지 않는 작품입니다.' });
+        return;
+      }
+      const session = await resolveCallerSession(req, res, true);
+      if (!session) {
+        res.status(401).json({ error: '세션을 확인할 수 없습니다.' });
+        return;
+      }
+
+      if (session.mode === 'user') {
+        const added = await addArtworkToDbCollection(session.userId, collectionId, artworkId);
+        if (!added.found) {
+          res.status(404).json({ error: '해당 컬렉션을 찾을 수 없습니다.' });
+          return;
+        }
+        const state = await buildMeState(session);
+        res.json({ ok: true, savedToDb: added.savedToDb, state });
+        return;
+      }
+
+      const guest = getOrCreateGuestSession(session.sid);
+      const target = guest.collections.find((c) => c.id === collectionId);
+      if (!target) {
+        res.status(404).json({ error: '해당 컬렉션을 찾을 수 없습니다.' });
+        return;
+      }
+      if (!target.artworkIds.includes(artworkId)) {
+        target.artworkIds.push(artworkId);
+        saveGuestSession(guest);
+      }
+      const state = await buildMeState(session);
+      res.json({ ok: true, savedToDb: false, state });
+    } catch (err) {
+      console.error('[PUT /api/me/collections/:collectionId/artworks/:artworkId] error:', err);
+      res.status(500).json({ error: '컬렉션에 작품을 저장하지 못했습니다.' });
+    }
+  });
+
+  app.delete('/api/me/collections/:collectionId/artworks/:artworkId', async (req, res) => {
+    if (!verifySameOriginAndCsrf(req)) {
+      res.status(403).json({ error: '요청 출처가 확인되지 않았습니다.' });
+      return;
+    }
+    const collectionId = req.params.collectionId?.trim();
+    const artworkId = req.params.artworkId?.trim();
+    if (!collectionId || collectionId.length > 64 || !artworkId || artworkId.length > 64) {
+      res.status(400).json({ error: '유효하지 않은 컬렉션 또는 작품 ID입니다.' });
+      return;
+    }
+
+    try {
+      const session = await resolveCallerSession(req, res, true);
+      if (!session) {
+        res.status(401).json({ error: '세션을 확인할 수 없습니다.' });
+        return;
+      }
+
+      if (session.mode === 'user') {
+        const removed = await removeArtworkFromDbCollection(
+          session.userId,
+          collectionId,
+          artworkId
+        );
+        if (!removed.found) {
+          res.status(404).json({ error: '해당 컬렉션을 찾을 수 없습니다.' });
+          return;
+        }
+        const state = await buildMeState(session);
+        res.json({ ok: true, savedToDb: removed.savedToDb, state });
+        return;
+      }
+
+      const guest = getOrCreateGuestSession(session.sid);
+      const target = guest.collections.find((c) => c.id === collectionId);
+      if (!target) {
+        res.status(404).json({ error: '해당 컬렉션을 찾을 수 없습니다.' });
+        return;
+      }
+      target.artworkIds = target.artworkIds.filter((id) => id !== artworkId);
+      saveGuestSession(guest);
+      const state = await buildMeState(session);
+      res.json({ ok: true, savedToDb: false, state });
+    } catch (err) {
+      console.error('[DELETE /api/me/collections/:collectionId/artworks/:artworkId] error:', err);
+      res.status(500).json({ error: '컬렉션에서 작품을 삭제하지 못했습니다.' });
+    }
+  });
+
+  // Onboarding Taste Test (Bound to caller session & presented artwork IDs)
+  app.get('/api/taste-test/questions', async (req, res) => {
+    const env = getEnvStatus();
+    if (!env.configured) {
+      res.status(503).json({ error: 'TiDB Cloud 연결 정보가 설정되지 않았습니다.' });
+      return;
+    }
+    try {
+      const session = await resolveCallerSession(req, res, true);
+      if (!session) {
+        res.status(500).json({ error: '테스트 세션을 생성할 수 없습니다.' });
+        return;
+      }
+
+      const seedRaw =
+        typeof req.query.seed === 'string' ? Number.parseInt(req.query.seed, 10) : undefined;
+      const excludeRaw =
+        typeof req.query.exclude === 'string'
+          ? req.query.exclude
+              .split(',')
+              .map((s) => s.trim())
+              .filter((s) => s.length > 0 && s.length <= 64)
+              .slice(0, 40)
+          : [];
+
+      const steps = await getTasteTestSteps({
+        seed: Number.isFinite(seedRaw) ? seedRaw : undefined,
+        excludeIds: excludeRaw,
+      });
+
+      const presentedArtworkIds = steps.flatMap((step) => step.artworks.map((a) => a.id));
+      const sessionToken = issueTasteTestToken(session.sid, presentedArtworkIds);
+
       res.json({
         sessionToken,
         steps,
@@ -292,16 +991,34 @@ async function startServer() {
   });
 
   app.post('/api/taste-test/submit', async (req, res) => {
+    if (!verifySameOriginAndCsrf(req)) {
+      res.status(403).json({ error: '요청 출처가 확인되지 않았습니다.' });
+      return;
+    }
     const env = getEnvStatus();
     if (!env.configured) {
       res.status(503).json({ error: 'TiDB Cloud 연결 정보가 설정되지 않았습니다.' });
       return;
     }
 
-    const tokenValid = verifyOnboardingToken(req.headers.authorization);
-    if (!tokenValid) {
+    const session = await resolveCallerSession(req, res, false);
+    if (!session) {
       res.status(401).json({
-        error: '취향 테스트 세션 인증이 확인되지 않았습니다. 테스트를 다시 시작해 주세요.',
+        error: '유효한 이용자 세션이 없습니다. 페이지를 새로고침한 뒤 다시 시도해 주세요.',
+      });
+      return;
+    }
+
+    const authHeader = req.headers.authorization;
+    const rawTestToken =
+      typeof authHeader === 'string' && authHeader.startsWith('Bearer ')
+        ? authHeader.slice('Bearer '.length).trim()
+        : '';
+
+    const tokenCheck = verifyTasteTestToken(rawTestToken, session.sid);
+    if (!tokenCheck.valid) {
+      res.status(401).json({
+        error: '취향 테스트 토큰이 유효하지 않거나 만료되었습니다. 테스트를 다시 시작해 주세요.',
       });
       return;
     }
@@ -330,15 +1047,37 @@ async function startServer() {
       return;
     }
 
+    // Strict validation: every submitted artwork ID must belong to the presented set in the signed test token
+    const allPresented = cleanedIds.every((id) => tokenCheck.presentedSet.has(id));
+    if (!allPresented) {
+      res.status(400).json({
+        error: '제출된 작품 중 현재 테스트 단계에서 제시되지 않은 작품 ID가 포함되어 있습니다.',
+      });
+      return;
+    }
+
     try {
-      const result = await submitTasteTest(cleanedIds, true);
-      res.json(result);
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : '취향 테스트 결과를 생성하는 중 오류가 발생했습니다.';
-      if (msg.includes('최소 3개') || msg.includes('최대 20개') || msg.includes('유효한 작품')) {
-        res.status(400).json({ error: msg });
+      const validIds = await validateExistingArtworkIds(cleanedIds);
+      if (validIds.length < 3) {
+        res.status(400).json({ error: '유효한 작품이 최소 3개 이상 선택되어야 합니다.' });
         return;
       }
+
+      if (session.mode === 'user') {
+        const result = await submitTasteTestForDbUser(session.userId, validIds);
+        res.json(result);
+        return;
+      }
+
+      const guest = getOrCreateGuestSession(session.sid);
+      const mergedLiked = Array.from(new Set([...guest.likedArtworkIds, ...validIds]));
+      guest.likedArtworkIds = mergedLiked;
+      guest.hasCompletedTasteTest = true;
+      saveGuestSession(guest);
+
+      const result = await computeTasteTestForGuest(validIds, mergedLiked);
+      res.json(result);
+    } catch (err) {
       console.error('[/api/taste-test/submit] error:', err);
       res.status(500).json({ error: '취향 테스트 결과를 생성하는 중 오류가 발생했습니다.' });
     }

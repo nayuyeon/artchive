@@ -1,3 +1,4 @@
+import crypto from 'crypto';
 import mysql from 'mysql2/promise';
 import type { Pool, ResultSetHeader, RowDataPacket } from 'mysql2/promise';
 import type {
@@ -25,6 +26,7 @@ import type {
   UserRecommendationsResponse,
   UserTasteResponse,
 } from '../src/types/artchive.ts';
+import type { GuestCollectionRecord } from './sessionStore.ts';
 
 interface TableColumns {
   [columnName: string]: string;
@@ -32,6 +34,7 @@ interface TableColumns {
 
 interface SchemaRegistry {
   tables: Record<string, TableColumns>;
+  autoIncrementCols: Set<string>;
   loadedAt: number;
 }
 
@@ -40,7 +43,7 @@ let poolSignature = '';
 let cachedSchema: SchemaRegistry | null = null;
 const SCHEMA_TTL_MS = 5 * 60 * 1000;
 
-export const ALLOWED_DEMO_USER_IDS = new Set<number>([1, 2, 3]);
+export const PROTECTED_SEED_USER_IDS = new Set<number>([1, 2, 3]);
 
 const CANONICAL_COLOR_FAMILIES: {
   id: ColorFamilyKey;
@@ -188,24 +191,30 @@ async function getSchemaRegistry(dbPool: Pool): Promise<SchemaRegistry> {
   }
 
   const [rows] = await dbPool.query<RowDataPacket[]>(
-    `SELECT TABLE_NAME, COLUMN_NAME
+    `SELECT TABLE_NAME, COLUMN_NAME, EXTRA
      FROM INFORMATION_SCHEMA.COLUMNS
      WHERE TABLE_SCHEMA = DATABASE()`
   );
 
   const tables: Record<string, TableColumns> = {};
+  const autoIncrementCols = new Set<string>();
   for (const row of rows) {
     const tableName = String(row.TABLE_NAME || '').toLowerCase();
     const colName = String(row.COLUMN_NAME || '');
+    const extra = String(row.EXTRA || '').toLowerCase();
     if (!tableName || !colName || !/^[a-zA-Z0-9_]+$/.test(colName)) continue;
     if (!tables[tableName]) {
       tables[tableName] = {};
     }
     tables[tableName][colName.toLowerCase()] = colName;
+    if (extra.includes('auto_increment')) {
+      autoIncrementCols.add(`${tableName}.${colName.toLowerCase()}`);
+    }
   }
 
   cachedSchema = {
     tables,
+    autoIncrementCols,
     loadedAt: Date.now(),
   };
   return cachedSchema;
@@ -1017,24 +1026,112 @@ export async function getArtworkDetail(artworkId: string): Promise<ArtworkDetail
 }
 
 // ============================================================================
-// Demo User Personalization (Read-Only, Strictly Restricted to user_id 1, 2, 3)
+// Per-User Auth, Isolated Taste Profiles, Recommendations, Likes & Collections
 // ============================================================================
 
-export const ONBOARDING_DEMO_EMAIL = 'onboarding_demo@artchive.local';
-export const ONBOARDING_DEMO_NICKNAME = 'taste_demo';
-
-export async function isReadableDemoUserId(userId: number): Promise<boolean> {
-  if (ALLOWED_DEMO_USER_IDS.has(userId)) return true;
-  if (!Number.isInteger(userId) || userId <= 3) return false;
-  const dbPool = getPool();
-  const [rows] = await dbPool.query<RowDataPacket[]>(
-    `SELECT user_id FROM users WHERE user_id = ? AND email = ? LIMIT 1`,
-    [userId, ONBOARDING_DEMO_EMAIL]
+function isWriteDeniedError(err: unknown): boolean {
+  if (!err || typeof err !== 'object' || !('code' in err)) return false;
+  const code = String((err as { code?: unknown }).code || '');
+  return (
+    code === 'ER_TABLEACCESS_DENIED_ERROR' ||
+    code === 'ER_DBACCESS_DENIED_ERROR' ||
+    code === 'ER_SPECIFIC_ACCESS_DENIED_ERROR'
   );
-  return rows.length > 0;
 }
 
-export async function getDemoUsers(): Promise<DemoUser[]> {
+function formatPctReason(ratio: number): string {
+  const pct = Math.round(ratio * 1000) / 10;
+  return `${pct.toFixed(1).replace(/\.0$/, '')}%`;
+}
+
+function buildRecommendationReason(params: {
+  colorSim: number;
+  emotionSim: number;
+  stylePref: number;
+  matchedColorFamily: string | null;
+  matchedEmotionKr: string | null;
+  styleName: string | null;
+}): string {
+  const parts: string[] = [];
+  if (params.colorSim > 0) {
+    const cf = params.matchedColorFamily
+      ? CANONICAL_COLOR_MAP.get(params.matchedColorFamily.toLowerCase())?.name ||
+        params.matchedColorFamily
+      : null;
+    parts.push(
+      cf
+        ? `선호 색감(${cf}) 일치도 ${formatPctReason(params.colorSim)}`
+        : `색감 일치도 ${formatPctReason(params.colorSim)}`
+    );
+  }
+  if (params.emotionSim > 0) {
+    parts.push(
+      params.matchedEmotionKr
+        ? `주요 공감 감정 '${params.matchedEmotionKr}' 등 감정 일치도 ${formatPctReason(params.emotionSim)}`
+        : `감정 일치도 ${formatPctReason(params.emotionSim)}`
+    );
+  }
+  if (params.stylePref > 0 && params.styleName) {
+    parts.push(`선호 사조 ${params.styleName}(${formatPctReason(params.stylePref)}) 반영`);
+  }
+  if (parts.length === 0) {
+    return '선택한 작품들과의 색감·감정·사조 종합 점수를 바탕으로 추천되었습니다.';
+  }
+  return parts.join(' · ');
+}
+
+export async function registerDbUser(
+  nickname: string,
+  email: string
+): Promise<{
+  ok: boolean;
+  reason?: 'EMAIL_EXISTS' | 'DB_WRITE_DENIED';
+  userId?: number;
+  nickname?: string;
+  email?: string;
+}> {
+  const dbPool = getPool();
+  const cleanNick = nickname.trim().slice(0, 60);
+  const cleanEmail = email.trim().toLowerCase().slice(0, 120);
+
+  const [existing] = await dbPool.query<RowDataPacket[]>(
+    `SELECT user_id FROM users WHERE LOWER(email) = ? LIMIT 1`,
+    [cleanEmail]
+  );
+  if (existing.length > 0) {
+    return { ok: false, reason: 'EMAIL_EXISTS' };
+  }
+
+  try {
+    const [insertRes] = await dbPool.query<ResultSetHeader>(
+      `INSERT INTO users (nickname, email) VALUES (?, ?)`,
+      [cleanNick, cleanEmail]
+    );
+    const userId = Number(insertRes.insertId);
+    if (!Number.isInteger(userId) || userId <= 3) {
+      throw new Error('유효한 신규 이용자 ID를 생성하지 못했습니다.');
+    }
+    return { ok: true, userId, nickname: cleanNick, email: cleanEmail };
+  } catch (err) {
+    if (isWriteDeniedError(err)) {
+      return { ok: false, reason: 'DB_WRITE_DENIED' };
+    }
+    if (
+      err &&
+      typeof err === 'object' &&
+      'code' in err &&
+      String((err as { code?: unknown }).code) === 'ER_DUP_ENTRY'
+    ) {
+      return { ok: false, reason: 'EMAIL_EXISTS' };
+    }
+    throw err;
+  }
+}
+
+export async function getDbUserRecord(
+  userId: number
+): Promise<{ user: DemoUser; email: string | null } | null> {
+  if (!Number.isInteger(userId) || userId <= 3) return null;
   const dbPool = getPool();
   const registry = await getSchemaRegistry(dbPool);
   const s = resolveSchemaCols(registry);
@@ -1042,46 +1139,45 @@ export async function getDemoUsers(): Promise<DemoUser[]> {
   const [rows] = await dbPool.query<RowDataPacket[]>(
     `SELECT
        ${safeIdent(s.userIdCol)} AS user_id,
-       ${s.userUsernameCol ? `${safeIdent(s.userUsernameCol)} AS username` : `CONCAT('user0', ${safeIdent(s.userIdCol)}) AS username`},
-       ${s.userDisplayCol ? `${safeIdent(s.userDisplayCol)} AS display_name` : `CONCAT('user0', ${safeIdent(s.userIdCol)}) AS display_name`}
-     FROM users
-     WHERE ${safeIdent(s.userIdCol)} IN (1, 2, 3)
-        OR email = ?
-     ORDER BY ${safeIdent(s.userIdCol)} ASC`,
-    [ONBOARDING_DEMO_EMAIL]
-  );
-
-  return rows.map((r) => ({
-    userId: Number(r.user_id),
-    username: String(r.username || `user0${r.user_id}`),
-    displayName: String(r.display_name || r.username || `user0${r.user_id}`),
-  }));
-}
-
-async function getDemoUserById(
-  dbPool: Pool,
-  s: ReturnType<typeof resolveSchemaCols>,
-  userId: number
-): Promise<DemoUser> {
-  const [rows] = await dbPool.query<RowDataPacket[]>(
-    `SELECT
-       ${safeIdent(s.userIdCol)} AS user_id,
-       ${s.userUsernameCol ? `${safeIdent(s.userUsernameCol)} AS username` : `CONCAT('user0', ${safeIdent(s.userIdCol)}) AS username`},
-       ${s.userDisplayCol ? `${safeIdent(s.userDisplayCol)} AS display_name` : `CONCAT('user0', ${safeIdent(s.userIdCol)}) AS display_name`}
+       ${s.userUsernameCol ? `${safeIdent(s.userUsernameCol)} AS username` : `CONCAT('user_', ${safeIdent(s.userIdCol)}) AS username`},
+       ${s.userDisplayCol ? `${safeIdent(s.userDisplayCol)} AS display_name` : `CONCAT('user_', ${safeIdent(s.userIdCol)}) AS display_name`},
+       email
      FROM users
      WHERE ${safeIdent(s.userIdCol)} = ?
+       AND ${safeIdent(s.userIdCol)} > 3
      LIMIT 1`,
     [userId]
   );
 
-  if (rows.length > 0) {
-    return {
-      userId: Number(rows[0].user_id),
-      username: String(rows[0].username || `user0${userId}`),
-      displayName: String(rows[0].display_name || rows[0].username || `user0${userId}`),
-    };
-  }
-  return { userId, username: `user0${userId}`, displayName: `user0${userId}` };
+  if (rows.length === 0) return null;
+  const r = rows[0];
+  return {
+    user: {
+      userId: Number(r.user_id),
+      username: String(r.username || `member_${r.user_id}`),
+      displayName: String(r.display_name || r.username || `member_${r.user_id}`),
+      mode: 'user',
+    },
+    email: r.email ? String(r.email) : null,
+  };
+}
+
+export async function getDbUserLikedIds(userId: number): Promise<string[]> {
+  if (!Number.isInteger(userId) || userId <= 3) return [];
+  const dbPool = getPool();
+  const registry = await getSchemaRegistry(dbPool);
+  const s = resolveSchemaCols(registry);
+
+  const likedCondition = s.fbIsLiked
+    ? `AND ${safeIdent(s.fbIsLiked)} = 1`
+    : '';
+  const [rows] = await dbPool.query<RowDataPacket[]>(
+    `SELECT ${safeIdent(s.fbArtworkId)} AS artwork_id
+     FROM user_feedback
+     WHERE ${safeIdent(s.fbUserId)} = ? ${likedCondition}`,
+    [userId]
+  );
+  return rows.map((r) => String(r.artwork_id));
 }
 
 function normalizePrefScore(raw: unknown): number {
@@ -1090,9 +1186,10 @@ function normalizePrefScore(raw: unknown): number {
   return val;
 }
 
-export async function getUserTaste(userId: number): Promise<UserTasteResponse> {
-  if (!(await isReadableDemoUserId(userId))) {
-    throw new Error('허용되지 않은 시연용 이용자 ID입니다.');
+export async function getDbUserTaste(userId: number): Promise<UserTasteResponse> {
+  const userRecord = await getDbUserRecord(userId);
+  if (!userRecord) {
+    throw new Error('이용자 정보를 찾을 수 없습니다.');
   }
 
   const dbPool = getPool();
@@ -1108,8 +1205,7 @@ export async function getUserTaste(userId: number): Promise<UserTasteResponse> {
     likedWhereParts.push(`uf.${safeIdent(s.fbScore)} > 0`);
   }
 
-  const [user, [prefRows], [emotionRows], [styleRows], [likedRows]] = await Promise.all([
-    getDemoUserById(dbPool, s, userId),
+  const [[prefRows], [emotionRows], [styleRows], [likedRows]] = await Promise.all([
     dbPool.query<RowDataPacket[]>(
       `SELECT
          ${safeIdent(s.prefType)} AS preference_type,
@@ -1163,7 +1259,6 @@ export async function getUserTaste(userId: number): Promise<UserTasteResponse> {
     const type = String(row.preference_type || '').trim().toLowerCase();
     const rawVal = String(row.preference_value ?? '').trim();
     const rawScore = normalizePrefScore(row.preference_score);
-    // Normalize to 0..1 if stored in 0..100, or preserve 0..1
     const score = rawScore > 1.0001 ? rawScore / 100 : rawScore;
 
     if (type === 'color') {
@@ -1175,8 +1270,7 @@ export async function getUserTaste(userId: number): Promise<UserTasteResponse> {
         score,
       });
     } else if (type === 'emotion') {
-      const emo =
-        emotionById.get(rawVal) || emotionByName.get(rawVal.toLowerCase()) || null;
+      const emo = emotionById.get(rawVal) || emotionByName.get(rawVal.toLowerCase()) || null;
       emotionPreferences.push({
         value: rawVal,
         label: emo ? emo.nameKr : rawVal,
@@ -1204,7 +1298,9 @@ export async function getUserTaste(userId: number): Promise<UserTasteResponse> {
   );
 
   return {
-    user,
+    user: userRecord.user,
+    savedToDb: true,
+    persistenceNotice: `인증된 개인 계정(${userRecord.user.username})의 user_feedback과 user_preference VIEW에서 실시간으로 조회했습니다.`,
     colorPreferences,
     emotionPreferences,
     stylePreferences,
@@ -1212,12 +1308,160 @@ export async function getUserTaste(userId: number): Promise<UserTasteResponse> {
   };
 }
 
-export async function getUserRecommendations(
+export async function getGuestUserTaste(likedArtworkIds: string[]): Promise<UserTasteResponse> {
+  const guestUser: DemoUser = {
+    userId: null,
+    username: 'guest_session',
+    displayName: '독립 시연 세션',
+    mode: 'guest',
+  };
+  const persistenceNotice =
+    '비인증 시연용 세션에서 계산된 취향 결과입니다. 데이터베이스(TiDB)에는 저장되지 않았으며, 새로고침 후에도 현재 브라우저 세션에서 유지됩니다.';
+
+  const cleanIds = Array.from(
+    new Set(likedArtworkIds.map((id) => id.trim()).filter((id) => id.length > 0 && id.length <= 64))
+  );
+  if (cleanIds.length === 0) {
+    return {
+      user: guestUser,
+      savedToDb: false,
+      persistenceNotice,
+      colorPreferences: [],
+      emotionPreferences: [],
+      stylePreferences: [],
+      likedArtworks: [],
+    };
+  }
+
+  const dbPool = getPool();
+  const registry = await getSchemaRegistry(dbPool);
+  const s = resolveSchemaCols(registry);
+
+  const computed = await computeSessionPreferences(dbPool, s, cleanIds);
+  return {
+    user: guestUser,
+    savedToDb: false,
+    persistenceNotice,
+    ...computed,
+  };
+}
+
+async function computeSessionPreferences(
+  dbPool: Pool,
+  s: ReturnType<typeof resolveSchemaCols>,
+  artworkIds: string[]
+): Promise<{
+  colorPreferences: PreferenceItem[];
+  emotionPreferences: PreferenceItem[];
+  stylePreferences: PreferenceItem[];
+  likedArtworks: ArtworkSummary[];
+}> {
+  const placeholders = artworkIds.map(() => '?').join(', ');
+
+  const [[selectedRows], [colorPrefRows], [emotionPrefRows], [stylePrefRows]] = await Promise.all([
+    dbPool.query<RowDataPacket[]>(
+      `SELECT ${artworkSelectColumns(s)}
+       FROM artwork a
+       ${artworkJoins(s)}
+       WHERE a.${safeIdent(s.awId)} IN (${placeholders})`,
+      artworkIds
+    ),
+    dbPool.query<RowDataPacket[]>(
+      `SELECT
+         LOWER(TRIM(${safeIdent(s.colFamily)})) AS pref_value,
+         SUM(${safeIdent(s.colRatio)}) AS raw_sum
+       FROM artwork_color
+       WHERE ${safeIdent(s.colAid)} IN (${placeholders})
+         AND ${safeIdent(s.colFamily)} IS NOT NULL AND TRIM(${safeIdent(s.colFamily)}) <> ''
+       GROUP BY LOWER(TRIM(${safeIdent(s.colFamily)}))
+       ORDER BY raw_sum DESC`,
+      artworkIds
+    ),
+    dbPool.query<RowDataPacket[]>(
+      `SELECT
+         e.${safeIdent(s.emoPk)} AS emotion_id,
+         e.${safeIdent(s.emoName)} AS emotion_name,
+         e.${safeIdent(s.emoNameKr)} AS emotion_name_kr,
+         AVG(aer.${safeIdent(s.rvRatio)}) AS avg_ratio
+       FROM artwork_emotion_ratio aer
+       INNER JOIN emotion e ON aer.${safeIdent(s.rvEid)} = e.${safeIdent(s.emoPk)}
+       WHERE aer.${safeIdent(s.rvAid)} IN (${placeholders})
+       GROUP BY e.${safeIdent(s.emoPk)}, e.${safeIdent(s.emoName)}, e.${safeIdent(s.emoNameKr)}
+       ORDER BY avg_ratio DESC`,
+      artworkIds
+    ),
+    dbPool.query<RowDataPacket[]>(
+      `SELECT
+         st.${safeIdent(s.stylePk)} AS style_id,
+         st.${safeIdent(s.styleName)} AS style_name,
+         COUNT(*) AS cnt
+       FROM artwork a
+       INNER JOIN art_style st ON a.${safeIdent(s.awStyleId)} = st.${safeIdent(s.stylePk)}
+       WHERE a.${safeIdent(s.awId)} IN (${placeholders})
+       GROUP BY st.${safeIdent(s.stylePk)}, st.${safeIdent(s.styleName)}
+       ORDER BY cnt DESC`,
+      artworkIds
+    ),
+  ]);
+
+  const totalColorSum = colorPrefRows.reduce((acc, r) => acc + Number(r.raw_sum ?? 0), 0);
+  const colorPreferences: PreferenceItem[] = colorPrefRows.map((r) => {
+    const val = String(r.pref_value);
+    const cf = CANONICAL_COLOR_MAP.get(val.toLowerCase());
+    return {
+      value: val,
+      label: cf ? cf.name : val,
+      swatchHex: cf ? cf.swatchHex : '#7A766F',
+      score: totalColorSum > 0 ? Number(r.raw_sum) / totalColorSum : 0,
+    };
+  });
+
+  const emotionPreferences: PreferenceItem[] = emotionPrefRows.map((r) => ({
+    value: String(r.emotion_name ?? r.emotion_id),
+    label: String(r.emotion_name_kr || r.emotion_name || ''),
+    subLabel: r.emotion_name ? String(r.emotion_name) : null,
+    score: Number(r.avg_ratio ?? 0),
+  }));
+
+  const totalStyleCnt = stylePrefRows.reduce((acc, r) => acc + Number(r.cnt ?? 0), 0);
+  const stylePreferences: PreferenceItem[] = stylePrefRows.map((r) => ({
+    value: String(r.style_name),
+    label: String(r.style_name),
+    score: totalStyleCnt > 0 ? Number(r.cnt) / totalStyleCnt : 0,
+  }));
+
+  // Preserve most-recently-liked order
+  const rowMap = new Map(selectedRows.map((r) => [String(r.artwork_id), r]));
+  const orderedRows = [...artworkIds]
+    .reverse()
+    .map((id) => rowMap.get(id))
+    .filter((r): r is RowDataPacket => Boolean(r));
+
+  const neededIds = orderedRows.map((r) => String(r.artwork_id));
+  const [colorsMap, emotionsMap] = await Promise.all([
+    fetchColorsForArtworks(dbPool, s, neededIds),
+    fetchTopEmotionsForArtworks(dbPool, s, neededIds),
+  ]);
+
+  const likedArtworks = orderedRows.map((r) =>
+    mapRowToArtworkSummary(r, colorsMap, emotionsMap)
+  );
+
+  return {
+    colorPreferences,
+    emotionPreferences,
+    stylePreferences,
+    likedArtworks,
+  };
+}
+
+export async function getDbUserRecommendations(
   userId: number,
   limitParam = 30
 ): Promise<UserRecommendationsResponse> {
-  if (!(await isReadableDemoUserId(userId))) {
-    throw new Error('허용되지 않은 시연용 이용자 ID입니다.');
+  const userRecord = await getDbUserRecord(userId);
+  if (!userRecord) {
+    throw new Error('이용자 정보를 찾을 수 없습니다.');
   }
 
   const dbPool = getPool();
@@ -1225,15 +1469,24 @@ export async function getUserRecommendations(
   const s = resolveSchemaCols(registry);
   const limit = Math.min(60, Math.max(1, limitParam));
 
-  const user = await getDemoUserById(dbPool, s, userId);
-
-  // Check if user_preference scores are stored on 0..1 or 0..100 scale
   const [scaleRows] = await dbPool.query<RowDataPacket[]>(
-    `SELECT MAX(${safeIdent(s.prefScore)}) AS max_score
+    `SELECT COUNT(*) AS cnt, MAX(${safeIdent(s.prefScore)}) AS max_score
      FROM user_preference
      WHERE ${safeIdent(s.prefUserId)} = ?`,
     [userId]
   );
+  const prefCount = Number(scaleRows[0]?.cnt ?? 0);
+  if (prefCount === 0) {
+    return {
+      user: userRecord.user,
+      savedToDb: true,
+      persistenceNotice: `인증된 계정(${userRecord.user.username})의 저장된 취향 데이터를 기준으로 추천합니다.`,
+      hasPreferences: false,
+      total: 0,
+      items: [],
+    };
+  }
+
   const maxPrefScore = Number(scaleRows[0]?.max_score ?? 0);
   const prefDivisor = maxPrefScore > 1.0001 ? 100.0 : 1.0;
 
@@ -1259,7 +1512,12 @@ export async function getUserRecommendations(
      color_sim AS (
        SELECT
          acf.artwork_id,
-         SUM(LEAST(acf.ratio, ucp.pref_ratio)) AS sim
+         SUM(LEAST(acf.ratio, ucp.pref_ratio)) AS sim,
+         SUBSTRING_INDEX(
+           GROUP_CONCAT(acf.color_family ORDER BY LEAST(acf.ratio, ucp.pref_ratio) DESC SEPARATOR ','),
+           ',',
+           1
+         ) AS top_matched_color
        FROM art_color_family acf
        INNER JOIN user_color_pref ucp ON acf.color_family = ucp.color_family
        GROUP BY acf.artwork_id
@@ -1267,6 +1525,7 @@ export async function getUserRecommendations(
      user_emotion_pref AS (
        SELECT
          e.${safeIdent(s.emoPk)} AS emotion_id,
+         e.${safeIdent(s.emoNameKr)} AS emotion_name_kr,
          SUM(up.${safeIdent(s.prefScore)} / ?) AS pref_ratio
        FROM user_preference up
        INNER JOIN emotion e
@@ -1275,12 +1534,17 @@ export async function getUserRecommendations(
          OR LOWER(TRIM(up.${safeIdent(s.prefValue)})) = LOWER(TRIM(e.${safeIdent(s.emoNameKr)}))
        WHERE up.${safeIdent(s.prefUserId)} = ?
          AND LOWER(TRIM(up.${safeIdent(s.prefType)})) = 'emotion'
-       GROUP BY e.${safeIdent(s.emoPk)}
+       GROUP BY e.${safeIdent(s.emoPk)}, e.${safeIdent(s.emoNameKr)}
      ),
      emotion_sim AS (
        SELECT
          aer.${safeIdent(s.rvAid)} AS artwork_id,
-         SUM(LEAST(aer.${safeIdent(s.rvRatio)}, uep.pref_ratio)) AS sim
+         SUM(LEAST(aer.${safeIdent(s.rvRatio)}, uep.pref_ratio)) AS sim,
+         SUBSTRING_INDEX(
+           GROUP_CONCAT(uep.emotion_name_kr ORDER BY LEAST(aer.${safeIdent(s.rvRatio)}, uep.pref_ratio) DESC SEPARATOR ','),
+           ',',
+           1
+         ) AS top_matched_emotion
        FROM artwork_emotion_ratio aer
        INNER JOIN user_emotion_pref uep ON aer.${safeIdent(s.rvEid)} = uep.emotion_id
        GROUP BY aer.${safeIdent(s.rvAid)}
@@ -1300,7 +1564,9 @@ export async function getUserRecommendations(
      SELECT
        ${artworkSelectColumns(s)},
        COALESCE(cs.sim, 0) AS color_similarity,
+       cs.top_matched_color,
        COALESCE(es.sim, 0) AS emotion_similarity,
+       es.top_matched_emotion,
        COALESCE(usp.pref_score, 0) AS style_preference,
        (
          COALESCE(cs.sim, 0) * 0.5 +
@@ -1331,39 +1597,295 @@ export async function getUserRecommendations(
   ]);
 
   const items: RecommendedArtwork[] = rows.map((row) => {
+    const summary = mapRowToArtworkSummary(row, colorsMap, emotionsMap);
     const recScore = Math.round(Number(row.recommendation_score ?? 0) * 10) / 10;
     const colorSim = Number(row.color_similarity ?? 0);
     const emoSim = Number(row.emotion_similarity ?? 0);
     const stylePref = Number(row.style_preference ?? 0);
     return {
-      ...mapRowToArtworkSummary(row, colorsMap, emotionsMap),
+      ...summary,
       recommendationScore: recScore,
       colorSimilarity: colorSim,
       emotionSimilarity: emoSim,
       stylePreference: stylePref,
       similarityScore: recScore,
       styleScore: stylePref,
+      recommendationReason: buildRecommendationReason({
+        colorSim,
+        emotionSim: emoSim,
+        stylePref,
+        matchedColorFamily: row.top_matched_color ? String(row.top_matched_color) : null,
+        matchedEmotionKr: row.top_matched_emotion ? String(row.top_matched_emotion) : null,
+        styleName: summary.styleName,
+      }),
     };
   });
 
   return {
-    user,
+    user: userRecord.user,
+    savedToDb: true,
+    persistenceNotice: `인증된 계정(${userRecord.user.username})의 user_preference VIEW 기반 SQL 추천 결과입니다.`,
+    hasPreferences: true,
     total: items.length,
     items,
   };
 }
 
-export async function getUserArchive(userId: number): Promise<UserArchiveResponse> {
-  if (!(await isReadableDemoUserId(userId))) {
-    throw new Error('허용되지 않은 시연용 이용자 ID입니다.');
+export async function getGuestUserRecommendations(
+  likedArtworkIds: string[],
+  limitParam = 30
+): Promise<UserRecommendationsResponse> {
+  const guestUser: DemoUser = {
+    userId: null,
+    username: 'guest_session',
+    displayName: '독립 시연 세션',
+    mode: 'guest',
+  };
+  const persistenceNotice =
+    '비인증 시연용 세션에서 계산된 맞춤 추천입니다. 데이터베이스에는 저장되지 않았습니다.';
+
+  const cleanIds = Array.from(
+    new Set(likedArtworkIds.map((id) => id.trim()).filter((id) => id.length > 0 && id.length <= 64))
+  );
+  if (cleanIds.length === 0) {
+    return {
+      user: guestUser,
+      savedToDb: false,
+      persistenceNotice,
+      hasPreferences: false,
+      total: 0,
+      items: [],
+    };
+  }
+
+  const dbPool = getPool();
+  const registry = await getSchemaRegistry(dbPool);
+  const s = resolveSchemaCols(registry);
+  const limit = Math.min(60, Math.max(1, limitParam));
+
+  const items = await computeSessionRecommendations(dbPool, s, cleanIds, limit);
+  return {
+    user: guestUser,
+    savedToDb: false,
+    persistenceNotice,
+    hasPreferences: true,
+    total: items.length,
+    items,
+  };
+}
+
+async function computeSessionRecommendations(
+  dbPool: Pool,
+  s: ReturnType<typeof resolveSchemaCols>,
+  artworkIds: string[],
+  limit = 30
+): Promise<RecommendedArtwork[]> {
+  const placeholders = artworkIds.map(() => '?').join(', ');
+
+  const [recRows] = await dbPool.query<RowDataPacket[]>(
+    `WITH session_color_pref AS (
+       SELECT
+         LOWER(TRIM(${safeIdent(s.colFamily)})) AS color_family,
+         SUM(${safeIdent(s.colRatio)}) / NULLIF(SUM(SUM(${safeIdent(s.colRatio)})) OVER (), 0) AS pref_ratio
+       FROM artwork_color
+       WHERE ${safeIdent(s.colAid)} IN (${placeholders})
+         AND ${safeIdent(s.colFamily)} IS NOT NULL AND TRIM(${safeIdent(s.colFamily)}) <> ''
+       GROUP BY LOWER(TRIM(${safeIdent(s.colFamily)}))
+     ),
+     art_color_family AS (
+       SELECT
+         ${safeIdent(s.colAid)} AS artwork_id,
+         LOWER(TRIM(${safeIdent(s.colFamily)})) AS color_family,
+         SUM(${safeIdent(s.colRatio)}) AS ratio
+       FROM artwork_color
+       WHERE ${safeIdent(s.colFamily)} IS NOT NULL AND TRIM(${safeIdent(s.colFamily)}) <> ''
+       GROUP BY ${safeIdent(s.colAid)}, LOWER(TRIM(${safeIdent(s.colFamily)}))
+     ),
+     color_sim AS (
+       SELECT
+         acf.artwork_id,
+         SUM(LEAST(acf.ratio, scp.pref_ratio)) AS sim,
+         SUBSTRING_INDEX(
+           GROUP_CONCAT(acf.color_family ORDER BY LEAST(acf.ratio, scp.pref_ratio) DESC SEPARATOR ','),
+           ',',
+           1
+         ) AS top_matched_color
+       FROM art_color_family acf
+       INNER JOIN session_color_pref scp ON acf.color_family = scp.color_family
+       GROUP BY acf.artwork_id
+     ),
+     session_emotion_pref AS (
+       SELECT
+         aer.${safeIdent(s.rvEid)} AS emotion_id,
+         e.${safeIdent(s.emoNameKr)} AS emotion_name_kr,
+         AVG(aer.${safeIdent(s.rvRatio)}) AS pref_ratio
+       FROM artwork_emotion_ratio aer
+       INNER JOIN emotion e ON aer.${safeIdent(s.rvEid)} = e.${safeIdent(s.emoPk)}
+       WHERE aer.${safeIdent(s.rvAid)} IN (${placeholders})
+       GROUP BY aer.${safeIdent(s.rvEid)}, e.${safeIdent(s.emoNameKr)}
+     ),
+     emotion_sim AS (
+       SELECT
+         aer.${safeIdent(s.rvAid)} AS artwork_id,
+         SUM(LEAST(aer.${safeIdent(s.rvRatio)}, sep.pref_ratio)) AS sim,
+         SUBSTRING_INDEX(
+           GROUP_CONCAT(sep.emotion_name_kr ORDER BY LEAST(aer.${safeIdent(s.rvRatio)}, sep.pref_ratio) DESC SEPARATOR ','),
+           ',',
+           1
+         ) AS top_matched_emotion
+       FROM artwork_emotion_ratio aer
+       INNER JOIN session_emotion_pref sep ON aer.${safeIdent(s.rvEid)} = sep.emotion_id
+       GROUP BY aer.${safeIdent(s.rvAid)}
+     ),
+     session_style_pref AS (
+       SELECT
+         ${safeIdent(s.awStyleId)} AS style_id,
+         COUNT(*) * 1.0 / SUM(COUNT(*)) OVER () AS pref_score
+       FROM artwork
+       WHERE ${safeIdent(s.awId)} IN (${placeholders})
+       GROUP BY ${safeIdent(s.awStyleId)}
+     )
+     SELECT
+       ${artworkSelectColumns(s)},
+       COALESCE(cs.sim, 0) AS color_similarity,
+       cs.top_matched_color,
+       COALESCE(es.sim, 0) AS emotion_similarity,
+       es.top_matched_emotion,
+       COALESCE(ssp.pref_score, 0) AS style_preference,
+       (
+         COALESCE(cs.sim, 0) * 0.5 +
+         COALESCE(es.sim, 0) * 0.3 +
+         COALESCE(ssp.pref_score, 0) * 0.2
+       ) * 100 AS recommendation_score
+     FROM artwork a
+     ${artworkJoins(s)}
+     LEFT JOIN color_sim cs ON cs.artwork_id = a.${safeIdent(s.awId)}
+     LEFT JOIN emotion_sim es ON es.artwork_id = a.${safeIdent(s.awId)}
+     LEFT JOIN session_style_pref ssp ON ssp.style_id = a.${safeIdent(s.awStyleId)}
+     WHERE a.${safeIdent(s.awId)} NOT IN (${placeholders})
+       AND EXISTS (SELECT 1 FROM artwork_color ac2 WHERE ac2.${safeIdent(s.colAid)} = a.${safeIdent(s.awId)})
+       AND EXISTS (SELECT 1 FROM artwork_emotion_ratio aer2 WHERE aer2.${safeIdent(s.rvAid)} = a.${safeIdent(s.awId)})
+     ORDER BY recommendation_score DESC, a.${safeIdent(s.awId)} ASC
+     LIMIT ?`,
+    [...artworkIds, ...artworkIds, ...artworkIds, ...artworkIds, limit]
+  );
+
+  const recIds = recRows.map((r) => String(r.artwork_id));
+  const [colorsMap, emotionsMap] = await Promise.all([
+    fetchColorsForArtworks(dbPool, s, recIds),
+    fetchTopEmotionsForArtworks(dbPool, s, recIds),
+  ]);
+
+  return recRows.map((r) => {
+    const summary = mapRowToArtworkSummary(r, colorsMap, emotionsMap);
+    const recScore = Math.round(Number(r.recommendation_score ?? 0) * 10) / 10;
+    const colorSim = Number(r.color_similarity ?? 0);
+    const emoSim = Number(r.emotion_similarity ?? 0);
+    const stylePref = Number(r.style_preference ?? 0);
+    return {
+      ...summary,
+      recommendationScore: recScore,
+      colorSimilarity: colorSim,
+      emotionSimilarity: emoSim,
+      stylePreference: stylePref,
+      similarityScore: recScore,
+      styleScore: stylePref,
+      recommendationReason: buildRecommendationReason({
+        colorSim,
+        emotionSim: emoSim,
+        stylePref,
+        matchedColorFamily: r.top_matched_color ? String(r.top_matched_color) : null,
+        matchedEmotionKr: r.top_matched_emotion ? String(r.top_matched_emotion) : null,
+        styleName: summary.styleName,
+      }),
+    };
+  });
+}
+
+// ============================================================================
+// Likes (DB user_feedback when authenticated + writable; otherwise session)
+// ============================================================================
+
+export async function artworkExists(artworkId: string): Promise<boolean> {
+  const dbPool = getPool();
+  const registry = await getSchemaRegistry(dbPool);
+  const s = resolveSchemaCols(registry);
+  const [rows] = await dbPool.query<RowDataPacket[]>(
+    `SELECT ${safeIdent(s.awId)} AS id FROM artwork WHERE ${safeIdent(s.awId)} = ? LIMIT 1`,
+    [artworkId]
+  );
+  return rows.length > 0;
+}
+
+export async function setDbUserLike(
+  userId: number,
+  artworkId: string,
+  liked: boolean
+): Promise<{ savedToDb: boolean }> {
+  if (!Number.isInteger(userId) || userId <= 3) {
+    throw new Error('보호된 시연 계정은 수정할 수 없습니다.');
   }
 
   const dbPool = getPool();
   const registry = await getSchemaRegistry(dbPool);
   const s = resolveSchemaCols(registry);
 
-  const [user, [collRows], [itemRows]] = await Promise.all([
-    getDemoUserById(dbPool, s, userId),
+  const conn = await dbPool.getConnection();
+  try {
+    await conn.beginTransaction();
+    if (liked) {
+      await conn.query(
+        `INSERT INTO user_feedback (${safeIdent(s.fbUserId)}, ${safeIdent(s.fbArtworkId)}, rating, ${safeIdent(s.fbIsLiked || 'is_liked')})
+         VALUES (?, ?, NULL, TRUE)
+         ON DUPLICATE KEY UPDATE ${safeIdent(s.fbIsLiked || 'is_liked')} = TRUE`,
+        [userId, artworkId]
+      );
+    } else {
+      await conn.query(
+        `DELETE FROM user_feedback
+         WHERE ${safeIdent(s.fbUserId)} = ?
+           AND ${safeIdent(s.fbUserId)} > 3
+           AND ${safeIdent(s.fbArtworkId)} = ?
+           AND rating IS NULL`,
+        [userId, artworkId]
+      );
+      await conn.query(
+        `UPDATE user_feedback
+         SET ${safeIdent(s.fbIsLiked || 'is_liked')} = FALSE
+         WHERE ${safeIdent(s.fbUserId)} = ?
+           AND ${safeIdent(s.fbUserId)} > 3
+           AND ${safeIdent(s.fbArtworkId)} = ?`,
+        [userId, artworkId]
+      );
+    }
+    await conn.commit();
+    return { savedToDb: true };
+  } catch (err) {
+    await conn.rollback().catch(() => {});
+    if (isWriteDeniedError(err)) {
+      return { savedToDb: false };
+    }
+    throw err;
+  } finally {
+    conn.release();
+  }
+}
+
+// ============================================================================
+// Personal Collections (DB collection & collection_artwork + Guest Archive)
+// ============================================================================
+
+export async function getDbUserArchive(userId: number): Promise<UserArchiveResponse> {
+  const userRecord = await getDbUserRecord(userId);
+  if (!userRecord) {
+    throw new Error('이용자 정보를 찾을 수 없습니다.');
+  }
+
+  const dbPool = getPool();
+  const registry = await getSchemaRegistry(dbPool);
+  const s = resolveSchemaCols(registry);
+
+  const [[collRows], [itemRows]] = await Promise.all([
     dbPool.query<RowDataPacket[]>(
       `SELECT
          c.${safeIdent(s.collId)} AS collection_id,
@@ -1407,11 +1929,16 @@ export async function getUserArchive(userId: number): Promise<UserArchiveRespons
   const collections: UserCollection[] = collRows.map((cr) => {
     const cid = String(cr.collection_id);
     const works = artworksByCollection.get(cid) ?? [];
+    const coverImages = works
+      .filter((w) => w.rightsVerified && Boolean(w.imageUrl))
+      .map((w) => w.imageUrl as string)
+      .slice(0, 4);
     return {
       id: cid,
-      name: String(cr.collection_name || 'Untitled Collection'),
+      name: String(cr.collection_name || '이름 없는 컬렉션'),
       description: cr.description ? String(cr.description) : null,
       artworkCount: works.length,
+      coverImages,
       artworks: works,
     };
   });
@@ -1419,15 +1946,409 @@ export async function getUserArchive(userId: number): Promise<UserArchiveRespons
   const totalSavedArtworks = collections.reduce((sum, c) => sum + c.artworkCount, 0);
 
   return {
-    user,
+    user: userRecord.user,
+    savedToDb: true,
+    persistenceNotice: `인증된 계정(${userRecord.user.username})의 collection 및 collection_artwork 테이블과 연동되어 있습니다.`,
     totalCollections: collections.length,
     totalSavedArtworks,
     collections,
   };
 }
 
+export async function getGuestArchive(
+  guestCollections: GuestCollectionRecord[]
+): Promise<UserArchiveResponse> {
+  const guestUser: DemoUser = {
+    userId: null,
+    username: 'guest_session',
+    displayName: '독립 시연 세션',
+    mode: 'guest',
+  };
+  const persistenceNotice =
+    '비인증 시연용 세션에서 관리되는 개인 컬렉션입니다. 데이터베이스에는 저장되지 않았습니다.';
+
+  const allArtworkIds = Array.from(
+    new Set(guestCollections.flatMap((c) => c.artworkIds))
+  );
+
+  const artworkMap = new Map<string, ArtworkSummary>();
+  if (allArtworkIds.length > 0) {
+    const dbPool = getPool();
+    const registry = await getSchemaRegistry(dbPool);
+    const s = resolveSchemaCols(registry);
+    const placeholders = allArtworkIds.map(() => '?').join(', ');
+
+    const [rows] = await dbPool.query<RowDataPacket[]>(
+      `SELECT ${artworkSelectColumns(s)}
+       FROM artwork a
+       ${artworkJoins(s)}
+       WHERE a.${safeIdent(s.awId)} IN (${placeholders})`,
+      allArtworkIds
+    );
+    const neededIds = rows.map((r) => String(r.artwork_id));
+    const [colorsMap, emotionsMap] = await Promise.all([
+      fetchColorsForArtworks(dbPool, s, neededIds),
+      fetchTopEmotionsForArtworks(dbPool, s, neededIds),
+    ]);
+    for (const r of rows) {
+      const summary = mapRowToArtworkSummary(r, colorsMap, emotionsMap);
+      artworkMap.set(summary.id, summary);
+    }
+  }
+
+  const collections: UserCollection[] = guestCollections.map((gc) => {
+    const works = gc.artworkIds
+      .map((id) => artworkMap.get(id))
+      .filter((w): w is ArtworkSummary => Boolean(w));
+    const coverImages = works
+      .filter((w) => w.rightsVerified && Boolean(w.imageUrl))
+      .map((w) => w.imageUrl as string)
+      .slice(0, 4);
+    return {
+      id: gc.id,
+      name: gc.name,
+      description: gc.description,
+      artworkCount: works.length,
+      coverImages,
+      artworks: works,
+    };
+  });
+
+  const totalSavedArtworks = collections.reduce((sum, c) => sum + c.artworkCount, 0);
+
+  return {
+    user: guestUser,
+    savedToDb: false,
+    persistenceNotice,
+    totalCollections: collections.length,
+    totalSavedArtworks,
+    collections,
+  };
+}
+
+export async function createDbCollection(
+  userId: number,
+  name: string,
+  description: string | null
+): Promise<{ savedToDb: boolean; collectionId?: string }> {
+  if (!Number.isInteger(userId) || userId <= 3) {
+    throw new Error('보호된 시연 계정은 수정할 수 없습니다.');
+  }
+  const dbPool = getPool();
+  const registry = await getSchemaRegistry(dbPool);
+  const s = resolveSchemaCols(registry);
+  const isAutoInc = registry.autoIncrementCols.has(`collection.${s.collId.toLowerCase()}`);
+
+  try {
+    if (isAutoInc) {
+      const cols = [safeIdent(s.collUserId), safeIdent(s.collName)];
+      const vals: (string | number | null)[] = [userId, name];
+      if (s.collDesc) {
+        cols.push(safeIdent(s.collDesc));
+        vals.push(description);
+      }
+      const [res] = await dbPool.query<ResultSetHeader>(
+        `INSERT INTO collection (${cols.join(', ')}) VALUES (${cols.map(() => '?').join(', ')})`,
+        vals
+      );
+      return { savedToDb: true, collectionId: String(res.insertId) };
+    }
+
+    const generatedId = `col_${crypto.randomUUID().slice(0, 12)}`;
+    const cols = [safeIdent(s.collId), safeIdent(s.collUserId), safeIdent(s.collName)];
+    const vals: (string | number | null)[] = [generatedId, userId, name];
+    if (s.collDesc) {
+      cols.push(safeIdent(s.collDesc));
+      vals.push(description);
+    }
+    await dbPool.query(
+      `INSERT INTO collection (${cols.join(', ')}) VALUES (${cols.map(() => '?').join(', ')})`,
+      vals
+    );
+    return { savedToDb: true, collectionId: generatedId };
+  } catch (err) {
+    if (isWriteDeniedError(err)) {
+      return { savedToDb: false };
+    }
+    throw err;
+  }
+}
+
+export async function updateDbCollection(
+  userId: number,
+  collectionId: string,
+  name: string,
+  description: string | null
+): Promise<{ savedToDb: boolean; found: boolean }> {
+  if (!Number.isInteger(userId) || userId <= 3) {
+    throw new Error('보호된 시연 계정은 수정할 수 없습니다.');
+  }
+  const dbPool = getPool();
+  const registry = await getSchemaRegistry(dbPool);
+  const s = resolveSchemaCols(registry);
+
+  try {
+    const sets = [`${safeIdent(s.collName)} = ?`];
+    const params: (string | number | null)[] = [name];
+    if (s.collDesc) {
+      sets.push(`${safeIdent(s.collDesc)} = ?`);
+      params.push(description);
+    }
+    params.push(collectionId, userId);
+
+    const [res] = await dbPool.query<ResultSetHeader>(
+      `UPDATE collection
+       SET ${sets.join(', ')}
+       WHERE ${safeIdent(s.collId)} = ?
+         AND ${safeIdent(s.collUserId)} = ?
+         AND ${safeIdent(s.collUserId)} > 3`,
+      params
+    );
+    return { savedToDb: true, found: res.affectedRows > 0 };
+  } catch (err) {
+    if (isWriteDeniedError(err)) {
+      return { savedToDb: false, found: false };
+    }
+    throw err;
+  }
+}
+
+export async function deleteDbCollection(
+  userId: number,
+  collectionId: string
+): Promise<{ savedToDb: boolean; found: boolean }> {
+  if (!Number.isInteger(userId) || userId <= 3) {
+    throw new Error('보호된 시연 계정은 수정할 수 없습니다.');
+  }
+  const dbPool = getPool();
+  const registry = await getSchemaRegistry(dbPool);
+  const s = resolveSchemaCols(registry);
+
+  const conn = await dbPool.getConnection();
+  try {
+    await conn.beginTransaction();
+    const [owned] = await conn.query<RowDataPacket[]>(
+      `SELECT ${safeIdent(s.collId)} AS cid
+       FROM collection
+       WHERE ${safeIdent(s.collId)} = ?
+         AND ${safeIdent(s.collUserId)} = ?
+         AND ${safeIdent(s.collUserId)} > 3
+       LIMIT 1`,
+      [collectionId, userId]
+    );
+    if (owned.length === 0) {
+      await conn.rollback();
+      return { savedToDb: true, found: false };
+    }
+
+    await conn.query(
+      `DELETE FROM collection_artwork WHERE ${safeIdent(s.caCollId)} = ?`,
+      [collectionId]
+    );
+    await conn.query(
+      `DELETE FROM collection
+       WHERE ${safeIdent(s.collId)} = ?
+         AND ${safeIdent(s.collUserId)} = ?
+         AND ${safeIdent(s.collUserId)} > 3`,
+      [collectionId, userId]
+    );
+    await conn.commit();
+    return { savedToDb: true, found: true };
+  } catch (err) {
+    await conn.rollback().catch(() => {});
+    if (isWriteDeniedError(err)) {
+      return { savedToDb: false, found: false };
+    }
+    throw err;
+  } finally {
+    conn.release();
+  }
+}
+
+export async function addArtworkToDbCollection(
+  userId: number,
+  collectionId: string,
+  artworkId: string
+): Promise<{ savedToDb: boolean; found: boolean }> {
+  if (!Number.isInteger(userId) || userId <= 3) {
+    throw new Error('보호된 시연 계정은 수정할 수 없습니다.');
+  }
+  const dbPool = getPool();
+  const registry = await getSchemaRegistry(dbPool);
+  const s = resolveSchemaCols(registry);
+
+  const conn = await dbPool.getConnection();
+  try {
+    await conn.beginTransaction();
+    const [owned] = await conn.query<RowDataPacket[]>(
+      `SELECT ${safeIdent(s.collId)} AS cid
+       FROM collection
+       WHERE ${safeIdent(s.collId)} = ?
+         AND ${safeIdent(s.collUserId)} = ?
+         AND ${safeIdent(s.collUserId)} > 3
+       LIMIT 1`,
+      [collectionId, userId]
+    );
+    if (owned.length === 0) {
+      await conn.rollback();
+      return { savedToDb: true, found: false };
+    }
+
+    const [existsRows] = await conn.query<RowDataPacket[]>(
+      `SELECT 1 AS hit
+       FROM collection_artwork
+       WHERE ${safeIdent(s.caCollId)} = ?
+         AND ${safeIdent(s.caArtworkId)} = ?
+       LIMIT 1`,
+      [collectionId, artworkId]
+    );
+    if (existsRows.length === 0) {
+      await conn.query(
+        `INSERT INTO collection_artwork (${safeIdent(s.caCollId)}, ${safeIdent(s.caArtworkId)})
+         VALUES (?, ?)`,
+        [collectionId, artworkId]
+      );
+    }
+    await conn.commit();
+    return { savedToDb: true, found: true };
+  } catch (err) {
+    await conn.rollback().catch(() => {});
+    if (isWriteDeniedError(err)) {
+      return { savedToDb: false, found: false };
+    }
+    throw err;
+  } finally {
+    conn.release();
+  }
+}
+
+export async function removeArtworkFromDbCollection(
+  userId: number,
+  collectionId: string,
+  artworkId: string
+): Promise<{ savedToDb: boolean; found: boolean }> {
+  if (!Number.isInteger(userId) || userId <= 3) {
+    throw new Error('보호된 시연 계정은 수정할 수 없습니다.');
+  }
+  const dbPool = getPool();
+  const registry = await getSchemaRegistry(dbPool);
+  const s = resolveSchemaCols(registry);
+
+  const conn = await dbPool.getConnection();
+  try {
+    await conn.beginTransaction();
+    const [owned] = await conn.query<RowDataPacket[]>(
+      `SELECT ${safeIdent(s.collId)} AS cid
+       FROM collection
+       WHERE ${safeIdent(s.collId)} = ?
+         AND ${safeIdent(s.collUserId)} = ?
+         AND ${safeIdent(s.collUserId)} > 3
+       LIMIT 1`,
+      [collectionId, userId]
+    );
+    if (owned.length === 0) {
+      await conn.rollback();
+      return { savedToDb: true, found: false };
+    }
+
+    await conn.query(
+      `DELETE FROM collection_artwork
+       WHERE ${safeIdent(s.caCollId)} = ?
+         AND ${safeIdent(s.caArtworkId)} = ?`,
+      [collectionId, artworkId]
+    );
+    await conn.commit();
+    return { savedToDb: true, found: true };
+  } catch (err) {
+    await conn.rollback().catch(() => {});
+    if (isWriteDeniedError(err)) {
+      return { savedToDb: false, found: false };
+    }
+    throw err;
+  } finally {
+    conn.release();
+  }
+}
+
+export async function migrateGuestDataToDbUser(
+  userId: number,
+  likedArtworkIds: string[],
+  guestCollections: GuestCollectionRecord[]
+): Promise<{ savedToDb: boolean }> {
+  if (!Number.isInteger(userId) || userId <= 3) {
+    return { savedToDb: false };
+  }
+  const dbPool = getPool();
+  const registry = await getSchemaRegistry(dbPool);
+  const s = resolveSchemaCols(registry);
+  const isAutoInc = registry.autoIncrementCols.has(`collection.${s.collId.toLowerCase()}`);
+
+  const conn = await dbPool.getConnection();
+  try {
+    await conn.beginTransaction();
+
+    for (const aid of likedArtworkIds) {
+      await conn.query(
+        `INSERT INTO user_feedback (${safeIdent(s.fbUserId)}, ${safeIdent(s.fbArtworkId)}, rating, ${safeIdent(s.fbIsLiked || 'is_liked')})
+         VALUES (?, ?, NULL, TRUE)
+         ON DUPLICATE KEY UPDATE ${safeIdent(s.fbIsLiked || 'is_liked')} = TRUE`,
+        [userId, aid]
+      );
+    }
+
+    for (const gc of guestCollections) {
+      let newCollId: string;
+      if (isAutoInc) {
+        const cols = [safeIdent(s.collUserId), safeIdent(s.collName)];
+        const vals: (string | number | null)[] = [userId, gc.name];
+        if (s.collDesc) {
+          cols.push(safeIdent(s.collDesc));
+          vals.push(gc.description);
+        }
+        const [ins] = await conn.query<ResultSetHeader>(
+          `INSERT INTO collection (${cols.join(', ')}) VALUES (${cols.map(() => '?').join(', ')})`,
+          vals
+        );
+        newCollId = String(ins.insertId);
+      } else {
+        newCollId = `col_${crypto.randomUUID().slice(0, 12)}`;
+        const cols = [safeIdent(s.collId), safeIdent(s.collUserId), safeIdent(s.collName)];
+        const vals: (string | number | null)[] = [newCollId, userId, gc.name];
+        if (s.collDesc) {
+          cols.push(safeIdent(s.collDesc));
+          vals.push(gc.description);
+        }
+        await conn.query(
+          `INSERT INTO collection (${cols.join(', ')}) VALUES (${cols.map(() => '?').join(', ')})`,
+          vals
+        );
+      }
+
+      const uniqueWorks = Array.from(new Set(gc.artworkIds));
+      for (const aid of uniqueWorks) {
+        await conn.query(
+          `INSERT INTO collection_artwork (${safeIdent(s.caCollId)}, ${safeIdent(s.caArtworkId)})
+           VALUES (?, ?)`,
+          [newCollId, aid]
+        );
+      }
+    }
+
+    await conn.commit();
+    return { savedToDb: true };
+  } catch (err) {
+    await conn.rollback().catch(() => {});
+    if (isWriteDeniedError(err)) {
+      return { savedToDb: false };
+    }
+    throw err;
+  } finally {
+    conn.release();
+  }
+}
+
 // ============================================================================
-// Onboarding Taste Test (5 Steps x 4 Works, Diverse Curation & Transaction Save)
+// Onboarding Taste Test (5 Steps x 4 Works, Varied Curation & Verified Submit)
 // ============================================================================
 
 interface EligibleCandidate {
@@ -1444,10 +2365,27 @@ interface EligibleCandidate {
   avgLight: number | null;
 }
 
-export async function getTasteTestSteps(): Promise<TasteTestStep[]> {
+function deterministicHashOrder(seed: number, id: string): number {
+  let h = (seed ^ 0x811c9dc5) >>> 0;
+  for (let i = 0; i < id.length; i++) {
+    h ^= id.charCodeAt(i);
+    h = Math.imul(h, 0x01000193) >>> 0;
+  }
+  return h;
+}
+
+export async function getTasteTestSteps(options?: {
+  seed?: number;
+  excludeIds?: string[];
+}): Promise<TasteTestStep[]> {
   const dbPool = getPool();
   const registry = await getSchemaRegistry(dbPool);
   const s = resolveSchemaCols(registry);
+  const seed =
+    options?.seed && Number.isFinite(options.seed)
+      ? Math.floor(options.seed)
+      : Math.floor(Math.random() * 1_000_000_000);
+  const excludeSet = new Set(options?.excludeIds ?? []);
 
   const [rows] = await dbPool.query<RowDataPacket[]>(
     `SELECT
@@ -1518,14 +2456,17 @@ export async function getTasteTestSteps(): Promise<TasteTestStep[]> {
   ): EligibleCandidate | null {
     const matches = poolCandidates.filter((c) => !usedIds.has(c.id) && predicate(c));
     if (matches.length === 0) return null;
-    if (preferFreshStyle) {
-      matches.sort((a, b) => {
+    matches.sort((a, b) => {
+      const ea = excludeSet.has(a.id) ? 1 : 0;
+      const eb = excludeSet.has(b.id) ? 1 : 0;
+      if (ea !== eb) return ea - eb;
+      if (preferFreshStyle) {
         const ca = a.styleId ? usedStyleCounts.get(a.styleId) ?? 0 : 0;
         const cb = b.styleId ? usedStyleCounts.get(b.styleId) ?? 0 : 0;
         if (ca !== cb) return ca - cb;
-        return a.id.localeCompare(b.id);
-      });
-    }
+      }
+      return deterministicHashOrder(seed, a.id) - deterministicHashOrder(seed, b.id);
+    });
     const chosen = matches[0];
     usedIds.add(chosen.id);
     if (chosen.styleId) {
@@ -1544,7 +2485,6 @@ export async function getTasteTestSteps(): Promise<TasteTestStep[]> {
     return out;
   }
 
-  // Step 1: Color Family Contrasts (warm red/orange, cool blue/cyan, green/yellow, neutral)
   const step1Groups = [
     (c: EligibleCandidate) => c.dominantColorFamily === 'red' || c.dominantColorFamily === 'orange',
     (c: EligibleCandidate) => c.dominantColorFamily === 'blue' || c.dominantColorFamily === 'cyan',
@@ -1557,7 +2497,6 @@ export async function getTasteTestSteps(): Promise<TasteTestStep[]> {
     step1Groups.map((fn) => pickOne(fn, true)).filter((c): c is EligibleCandidate => c !== null)
   );
 
-  // Step 2: Saturation & Lightness Quadrants
   const satValues = poolCandidates
     .map((c) => c.avgSat)
     .filter((v): v is number => v !== null)
@@ -1583,12 +2522,12 @@ export async function getTasteTestSteps(): Promise<TasteTestStep[]> {
     step2Groups.map((fn) => pickOne(fn, true)).filter((c): c is EligibleCandidate => c !== null)
   );
 
-  // Step 3: Emotion Diversity (4 distinct dominant emotions)
   const step3: EligibleCandidate[] = [];
   const step3Emotions = new Set<string>();
   const distinctEmotionIds = Array.from(
     new Set(poolCandidates.map((c) => c.topEmotionId).filter((e): e is string => Boolean(e)))
-  );
+  ).sort((a, b) => deterministicHashOrder(seed + 17, a) - deterministicHashOrder(seed + 17, b));
+
   for (const eid of distinctEmotionIds) {
     if (step3.length >= 4) break;
     if (step3Emotions.has(eid)) continue;
@@ -1600,12 +2539,16 @@ export async function getTasteTestSteps(): Promise<TasteTestStep[]> {
   }
   const step3Final = fillToFour(step3);
 
-  // Step 4: Art Style Diversity (4 distinct styles not yet heavily shown)
   const step4: EligibleCandidate[] = [];
   const step4Styles = new Set<string>();
   const distinctStyleIds = Array.from(
     new Set(poolCandidates.map((c) => c.styleId).filter((st): st is string => Boolean(st)))
-  ).sort((a, b) => (usedStyleCounts.get(a) ?? 0) - (usedStyleCounts.get(b) ?? 0));
+  ).sort((a, b) => {
+    const diff = (usedStyleCounts.get(a) ?? 0) - (usedStyleCounts.get(b) ?? 0);
+    if (diff !== 0) return diff;
+    return deterministicHashOrder(seed + 31, a) - deterministicHashOrder(seed + 31, b);
+  });
+
   for (const stId of distinctStyleIds) {
     if (step4.length >= 4) break;
     if (step4Styles.has(stId)) continue;
@@ -1617,10 +2560,12 @@ export async function getTasteTestSteps(): Promise<TasteTestStep[]> {
   }
   const step4Final = fillToFour(step4);
 
-  // Step 5: Final Balanced Archive Mix (diverse color_family + style)
   const step5: EligibleCandidate[] = [];
   const step5Colors = new Set<string>();
-  for (const c of poolCandidates) {
+  const rotatedForStep5 = [...poolCandidates].sort(
+    (a, b) => deterministicHashOrder(seed + 53, a.id) - deterministicHashOrder(seed + 53, b.id)
+  );
+  for (const c of rotatedForStep5) {
     if (step5.length >= 4) break;
     if (usedIds.has(c.id)) continue;
     if (c.dominantColorFamily && !step5Colors.has(c.dominantColorFamily)) {
@@ -1676,220 +2621,16 @@ export async function getTasteTestSteps(): Promise<TasteTestStep[]> {
   ];
 }
 
-async function computeSessionTasteAndRecommendations(
-  dbPool: Pool,
-  s: ReturnType<typeof resolveSchemaCols>,
-  artworkIds: string[]
-): Promise<Omit<TasteTestResultResponse, 'savedToDb' | 'saveNotice' | 'demoUser'>> {
-  const placeholders = artworkIds.map(() => '?').join(', ');
-
-  const [
-    [selectedRows],
-    [colorPrefRows],
-    [emotionPrefRows],
-    [stylePrefRows],
-  ] = await Promise.all([
-    dbPool.query<RowDataPacket[]>(
-      `SELECT ${artworkSelectColumns(s)}
-       FROM artwork a
-       ${artworkJoins(s)}
-       WHERE a.${safeIdent(s.awId)} IN (${placeholders})
-       ORDER BY a.${safeIdent(s.awId)} ASC`,
-      artworkIds
-    ),
-    dbPool.query<RowDataPacket[]>(
-      `SELECT
-         LOWER(TRIM(${safeIdent(s.colFamily)})) AS pref_value,
-         SUM(${safeIdent(s.colRatio)}) AS raw_sum
-       FROM artwork_color
-       WHERE ${safeIdent(s.colAid)} IN (${placeholders})
-         AND ${safeIdent(s.colFamily)} IS NOT NULL AND TRIM(${safeIdent(s.colFamily)}) <> ''
-       GROUP BY LOWER(TRIM(${safeIdent(s.colFamily)}))
-       ORDER BY raw_sum DESC`,
-      artworkIds
-    ),
-    dbPool.query<RowDataPacket[]>(
-      `SELECT
-         e.${safeIdent(s.emoPk)} AS emotion_id,
-         e.${safeIdent(s.emoName)} AS emotion_name,
-         e.${safeIdent(s.emoNameKr)} AS emotion_name_kr,
-         AVG(aer.${safeIdent(s.rvRatio)}) AS avg_ratio
-       FROM artwork_emotion_ratio aer
-       INNER JOIN emotion e ON aer.${safeIdent(s.rvEid)} = e.${safeIdent(s.emoPk)}
-       WHERE aer.${safeIdent(s.rvAid)} IN (${placeholders})
-       GROUP BY e.${safeIdent(s.emoPk)}, e.${safeIdent(s.emoName)}, e.${safeIdent(s.emoNameKr)}
-       ORDER BY avg_ratio DESC`,
-      artworkIds
-    ),
-    dbPool.query<RowDataPacket[]>(
-      `SELECT
-         st.${safeIdent(s.stylePk)} AS style_id,
-         st.${safeIdent(s.styleName)} AS style_name,
-         COUNT(*) AS cnt
-       FROM artwork a
-       INNER JOIN art_style st ON a.${safeIdent(s.awStyleId)} = st.${safeIdent(s.stylePk)}
-       WHERE a.${safeIdent(s.awId)} IN (${placeholders})
-       GROUP BY st.${safeIdent(s.stylePk)}, st.${safeIdent(s.styleName)}
-       ORDER BY cnt DESC`,
-      artworkIds
-    ),
-  ]);
-
-  const totalColorSum = colorPrefRows.reduce((acc, r) => acc + Number(r.raw_sum ?? 0), 0);
-  const colorPreferences: PreferenceItem[] = colorPrefRows.map((r) => {
-    const val = String(r.pref_value);
-    const cf = CANONICAL_COLOR_MAP.get(val.toLowerCase());
-    return {
-      value: val,
-      label: cf ? cf.name : val,
-      swatchHex: cf ? cf.swatchHex : '#7A766F',
-      score: totalColorSum > 0 ? Number(r.raw_sum) / totalColorSum : 0,
-    };
-  });
-
-  const emotionPreferences: PreferenceItem[] = emotionPrefRows.map((r) => ({
-    value: String(r.emotion_name ?? r.emotion_id),
-    label: String(r.emotion_name_kr || r.emotion_name || ''),
-    subLabel: r.emotion_name ? String(r.emotion_name) : null,
-    score: Number(r.avg_ratio ?? 0),
-  }));
-
-  const totalStyleCnt = stylePrefRows.reduce((acc, r) => acc + Number(r.cnt ?? 0), 0);
-  const stylePreferences: PreferenceItem[] = stylePrefRows.map((r) => ({
-    value: String(r.style_name),
-    label: String(r.style_name),
-    score: totalStyleCnt > 0 ? Number(r.cnt) / totalStyleCnt : 0,
-  }));
-
-  // Compute TOP 10 SQL recommendations matching the exact 50/30/20 formula
-  const [recRows] = await dbPool.query<RowDataPacket[]>(
-    `WITH session_color_pref AS (
-       SELECT
-         LOWER(TRIM(${safeIdent(s.colFamily)})) AS color_family,
-         SUM(${safeIdent(s.colRatio)}) / NULLIF(SUM(SUM(${safeIdent(s.colRatio)})) OVER (), 0) AS pref_ratio
-       FROM artwork_color
-       WHERE ${safeIdent(s.colAid)} IN (${placeholders})
-         AND ${safeIdent(s.colFamily)} IS NOT NULL AND TRIM(${safeIdent(s.colFamily)}) <> ''
-       GROUP BY LOWER(TRIM(${safeIdent(s.colFamily)}))
-     ),
-     art_color_family AS (
-       SELECT
-         ${safeIdent(s.colAid)} AS artwork_id,
-         LOWER(TRIM(${safeIdent(s.colFamily)})) AS color_family,
-         SUM(${safeIdent(s.colRatio)}) AS ratio
-       FROM artwork_color
-       WHERE ${safeIdent(s.colFamily)} IS NOT NULL AND TRIM(${safeIdent(s.colFamily)}) <> ''
-       GROUP BY ${safeIdent(s.colAid)}, LOWER(TRIM(${safeIdent(s.colFamily)}))
-     ),
-     color_sim AS (
-       SELECT acf.artwork_id, SUM(LEAST(acf.ratio, scp.pref_ratio)) AS sim
-       FROM art_color_family acf
-       INNER JOIN session_color_pref scp ON acf.color_family = scp.color_family
-       GROUP BY acf.artwork_id
-     ),
-     session_emotion_pref AS (
-       SELECT
-         ${safeIdent(s.rvEid)} AS emotion_id,
-         AVG(${safeIdent(s.rvRatio)}) AS pref_ratio
-       FROM artwork_emotion_ratio
-       WHERE ${safeIdent(s.rvAid)} IN (${placeholders})
-       GROUP BY ${safeIdent(s.rvEid)}
-     ),
-     emotion_sim AS (
-       SELECT aer.${safeIdent(s.rvAid)} AS artwork_id, SUM(LEAST(aer.${safeIdent(s.rvRatio)}, sep.pref_ratio)) AS sim
-       FROM artwork_emotion_ratio aer
-       INNER JOIN session_emotion_pref sep ON aer.${safeIdent(s.rvEid)} = sep.emotion_id
-       GROUP BY aer.${safeIdent(s.rvAid)}
-     ),
-     session_style_pref AS (
-       SELECT
-         ${safeIdent(s.awStyleId)} AS style_id,
-         COUNT(*) * 1.0 / SUM(COUNT(*)) OVER () AS pref_score
-       FROM artwork
-       WHERE ${safeIdent(s.awId)} IN (${placeholders})
-       GROUP BY ${safeIdent(s.awStyleId)}
-     )
-     SELECT
-       ${artworkSelectColumns(s)},
-       COALESCE(cs.sim, 0) AS color_similarity,
-       COALESCE(es.sim, 0) AS emotion_similarity,
-       COALESCE(ssp.pref_score, 0) AS style_preference,
-       (
-         COALESCE(cs.sim, 0) * 0.5 +
-         COALESCE(es.sim, 0) * 0.3 +
-         COALESCE(ssp.pref_score, 0) * 0.2
-       ) * 100 AS recommendation_score
-     FROM artwork a
-     ${artworkJoins(s)}
-     LEFT JOIN color_sim cs ON cs.artwork_id = a.${safeIdent(s.awId)}
-     LEFT JOIN emotion_sim es ON es.artwork_id = a.${safeIdent(s.awId)}
-     LEFT JOIN session_style_pref ssp ON ssp.style_id = a.${safeIdent(s.awStyleId)}
-     WHERE a.${safeIdent(s.awId)} NOT IN (${placeholders})
-       AND EXISTS (SELECT 1 FROM artwork_color ac2 WHERE ac2.${safeIdent(s.colAid)} = a.${safeIdent(s.awId)})
-       AND EXISTS (SELECT 1 FROM artwork_emotion_ratio aer2 WHERE aer2.${safeIdent(s.rvAid)} = a.${safeIdent(s.awId)})
-     ORDER BY recommendation_score DESC, a.${safeIdent(s.awId)} ASC
-     LIMIT 10`,
-    [...artworkIds, ...artworkIds, ...artworkIds, ...artworkIds]
+export async function validateExistingArtworkIds(rawIds: string[]): Promise<string[]> {
+  const dedupedIds = Array.from(
+    new Set(rawIds.map((id) => id.trim()).filter((id) => id.length > 0 && id.length <= 64))
   );
+  if (dedupedIds.length === 0) return [];
 
-  const allNeededIds = Array.from(
-    new Set([
-      ...selectedRows.map((r) => String(r.artwork_id)),
-      ...recRows.map((r) => String(r.artwork_id)),
-    ])
-  );
-  const [colorsMap, emotionsMap] = await Promise.all([
-    fetchColorsForArtworks(dbPool, s, allNeededIds),
-    fetchTopEmotionsForArtworks(dbPool, s, allNeededIds),
-  ]);
-
-  const selectedArtworks = selectedRows.map((r) =>
-    mapRowToArtworkSummary(r, colorsMap, emotionsMap)
-  );
-  const recommendations: RecommendedArtwork[] = recRows.map((r) => {
-    const recScore = Math.round(Number(r.recommendation_score ?? 0) * 10) / 10;
-    const colorSim = Number(r.color_similarity ?? 0);
-    const emoSim = Number(r.emotion_similarity ?? 0);
-    const stylePref = Number(r.style_preference ?? 0);
-    return {
-      ...mapRowToArtworkSummary(r, colorsMap, emotionsMap),
-      recommendationScore: recScore,
-      colorSimilarity: colorSim,
-      emotionSimilarity: emoSim,
-      stylePreference: stylePref,
-      similarityScore: recScore,
-      styleScore: stylePref,
-    };
-  });
-
-  return {
-    selectedArtworks,
-    colorPreferences,
-    emotionPreferences,
-    stylePreferences,
-    recommendations,
-  };
-}
-
-export async function submitTasteTest(
-  rawArtworkIds: string[],
-  allowPersist: boolean
-): Promise<TasteTestResultResponse> {
   const dbPool = getPool();
   const registry = await getSchemaRegistry(dbPool);
   const s = resolveSchemaCols(registry);
 
-  const dedupedIds = Array.from(
-    new Set(rawArtworkIds.map((id) => id.trim()).filter((id) => id.length > 0 && id.length <= 64))
-  );
-  if (dedupedIds.length < 3) {
-    throw new Error('취향 분석을 위해 최소 3개 이상의 작품을 선택해야 합니다.');
-  }
-  if (dedupedIds.length > 20) {
-    throw new Error('한 번에 최대 20개 작품까지 선택할 수 있습니다.');
-  }
-
-  // Validate that all submitted artwork IDs actually exist in the artwork table
   const placeholders = dedupedIds.map(() => '?').join(', ');
   const [validRows] = await dbPool.query<RowDataPacket[]>(
     `SELECT ${safeIdent(s.awId)} AS artwork_id
@@ -1897,97 +2638,111 @@ export async function submitTasteTest(
      WHERE ${safeIdent(s.awId)} IN (${placeholders})`,
     dedupedIds
   );
-  const validIds = validRows.map((r) => String(r.artwork_id));
-  if (validIds.length < 3) {
-    throw new Error('유효한 작품이 최소 3개 이상 선택되어야 합니다.');
+  const validSet = new Set(validRows.map((r) => String(r.artwork_id)));
+  return dedupedIds.filter((id) => validSet.has(id));
+}
+
+export async function submitTasteTestForDbUser(
+  userId: number,
+  validSelectedIds: string[]
+): Promise<TasteTestResultResponse> {
+  if (!Number.isInteger(userId) || userId <= 3) {
+    throw new Error('보호된 시연 계정은 수정할 수 없습니다.');
   }
+  const dbPool = getPool();
+  const registry = await getSchemaRegistry(dbPool);
+  const s = resolveSchemaCols(registry);
 
-  if (allowPersist) {
-    const conn = await dbPool.getConnection();
-    try {
-      await conn.beginTransaction();
-
-      const [existingUsers] = await conn.query<RowDataPacket[]>(
-        `SELECT user_id, nickname FROM users WHERE email = ? LIMIT 1`,
-        [ONBOARDING_DEMO_EMAIL]
-      );
-
-      let targetUserId: number;
-      if (existingUsers.length > 0) {
-        targetUserId = Number(existingUsers[0].user_id);
-      } else {
-        const [insertRes] = await conn.query<ResultSetHeader>(
-          `INSERT INTO users (nickname, email) VALUES (?, ?)`,
-          [ONBOARDING_DEMO_NICKNAME, ONBOARDING_DEMO_EMAIL]
-        );
-        targetUserId = Number(insertRes.insertId);
-      }
-
-      // Hard safeguard: never modify user01, user02, user03
-      if (!Number.isInteger(targetUserId) || targetUserId <= 3) {
-        throw new Error('Protected demo accounts cannot be modified.');
-      }
-
-      // Reset prior onboarding run ONLY for the dedicated onboarding demo user
+  const conn = await dbPool.getConnection();
+  try {
+    await conn.beginTransaction();
+    for (const aid of validSelectedIds) {
       await conn.query(
-        `DELETE FROM user_feedback WHERE user_id = ? AND user_id > 3`,
-        [targetUserId]
+        `INSERT INTO user_feedback (${safeIdent(s.fbUserId)}, ${safeIdent(s.fbArtworkId)}, rating, ${safeIdent(s.fbIsLiked || 'is_liked')})
+         VALUES (?, ?, NULL, TRUE)
+         ON DUPLICATE KEY UPDATE ${safeIdent(s.fbIsLiked || 'is_liked')} = TRUE`,
+        [userId, aid]
       );
-
-      // Insert selected artworks with is_liked = TRUE and rating = NULL (no synthetic 5-star rating)
-      for (const aid of validIds) {
-        await conn.query(
-          `INSERT INTO user_feedback (user_id, artwork_id, rating, is_liked)
-           VALUES (?, ?, NULL, TRUE)
-           ON DUPLICATE KEY UPDATE is_liked = TRUE`,
-          [targetUserId, aid]
-        );
-      }
-
-      await conn.commit();
-
-      // Query real user_preference VIEW and 50/30/20 SQL recommendations after commit
-      const [taste, recs] = await Promise.all([
-        getUserTaste(targetUserId),
-        getUserRecommendations(targetUserId, 10),
-      ]);
-
-      return {
-        savedToDb: true,
-        saveNotice:
-          '취향 테스트 전용 시연 계정(taste_demo)의 user_feedback에 저장한 뒤 user_preference VIEW를 조회했습니다. 기존 user01, user02, user03 데이터는 변경되지 않았습니다.',
-        demoUser: taste.user,
-        selectedArtworks: taste.likedArtworks,
-        colorPreferences: taste.colorPreferences,
-        emotionPreferences: taste.emotionPreferences,
-        stylePreferences: taste.stylePreferences,
-        recommendations: recs.items,
-      };
-    } catch (err) {
-      await conn.rollback().catch(() => {});
-      const code =
-        err && typeof err === 'object' && 'code' in err
-          ? String((err as { code?: unknown }).code || '')
-          : '';
-      const isWriteDenied =
-        code === 'ER_TABLEACCESS_DENIED_ERROR' ||
-        code === 'ER_DBACCESS_DENIED_ERROR' ||
-        code === 'ER_SPECIFIC_ACCESS_DENIED_ERROR';
-      if (!isWriteDenied) {
-        console.error('[submitTasteTest] transaction fallback:', err);
-      }
-      // Fall through to exact session-only calculation
-    } finally {
-      conn.release();
     }
-  }
+    await conn.commit();
 
-  const sessionResult = await computeSessionTasteAndRecommendations(dbPool, s, validIds);
+    const [taste, recs] = await Promise.all([
+      getDbUserTaste(userId),
+      getDbUserRecommendations(userId, 10),
+    ]);
+
+    return {
+      savedToDb: true,
+      saveNotice: `인증된 개인 계정(${taste.user.username})의 user_feedback 테이블에 저장한 뒤 user_preference VIEW에서 취향 프로필을 조회했습니다.`,
+      mode: 'user',
+      demoUser: taste.user,
+      selectedArtworks: taste.likedArtworks,
+      colorPreferences: taste.colorPreferences,
+      emotionPreferences: taste.emotionPreferences,
+      stylePreferences: taste.stylePreferences,
+      recommendations: recs.items,
+    };
+  } catch (err) {
+    await conn.rollback().catch(() => {});
+    if (!isWriteDeniedError(err)) {
+      console.error('[submitTasteTestForDbUser] fallback to session calculation:', err);
+    }
+    const [prefs, recs] = await Promise.all([
+      computeSessionPreferences(dbPool, s, validSelectedIds),
+      computeSessionRecommendations(dbPool, s, validSelectedIds, 10),
+    ]);
+    return {
+      savedToDb: false,
+      saveNotice:
+        '데이터베이스 쓰기 권한이 제한되어 비인증 시연 세션 기준으로 취향을 계산했습니다. 데이터베이스에는 저장되지 않았습니다.',
+      mode: 'guest',
+      demoUser: {
+        userId: null,
+        username: 'guest_session',
+        displayName: '독립 시연 세션',
+        mode: 'guest',
+      },
+      selectedArtworks: prefs.likedArtworks,
+      colorPreferences: prefs.colorPreferences,
+      emotionPreferences: prefs.emotionPreferences,
+      stylePreferences: prefs.stylePreferences,
+      recommendations: recs,
+    };
+  } finally {
+    conn.release();
+  }
+}
+
+export async function computeTasteTestForGuest(
+  newlySelectedIds: string[],
+  mergedLikedIds: string[]
+): Promise<TasteTestResultResponse> {
+  const dbPool = getPool();
+  const registry = await getSchemaRegistry(dbPool);
+  const s = resolveSchemaCols(registry);
+
+  const [selectedSummary, prefSummary, recommendations] = await Promise.all([
+    computeSessionPreferences(dbPool, s, newlySelectedIds),
+    computeSessionPreferences(dbPool, s, mergedLikedIds),
+    computeSessionRecommendations(dbPool, s, mergedLikedIds, 10),
+  ]);
+
   return {
     savedToDb: false,
     saveNotice:
-      '쓰기 권한 또는 인증 확인 전 상태이므로 테스트 세션 내에서 동일한 기준으로 취향을 계산했습니다. 데이터베이스에는 저장되지 않았습니다.',
-    demoUser: null,
-    ...sessionResult,
+      '비인증 시연 세션에서 계산된 취향 결과이며 데이터베이스(TiDB)에는 저장되지 않았습니다. 페이지 이동 및 새로고침 후에도 현재 브라우저 세션에 유지됩니다.',
+    mode: 'guest',
+    demoUser: {
+      userId: null,
+      username: 'guest_session',
+      displayName: '독립 시연 세션',
+      mode: 'guest',
+    },
+    selectedArtworks: selectedSummary.likedArtworks,
+    colorPreferences: prefSummary.colorPreferences,
+    emotionPreferences: prefSummary.emotionPreferences,
+    stylePreferences: prefSummary.stylePreferences,
+    recommendations,
   };
 }
+

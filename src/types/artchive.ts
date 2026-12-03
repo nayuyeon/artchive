@@ -128,9 +128,10 @@ export interface ArtworksListResponse {
 }
 
 export interface DemoUser {
-  userId: number;
+  userId: number | null;
   username: string;
   displayName: string;
+  mode: 'guest' | 'user';
 }
 
 export interface PreferenceItem {
@@ -144,6 +145,8 @@ export interface PreferenceItem {
 
 export interface UserTasteResponse {
   user: DemoUser;
+  savedToDb: boolean;
+  persistenceNotice: string;
   colorPreferences: PreferenceItem[];
   emotionPreferences: PreferenceItem[];
   stylePreferences: PreferenceItem[];
@@ -155,10 +158,14 @@ export interface RecommendedArtwork extends ArtworkSummary {
   colorSimilarity: number;
   emotionSimilarity: number;
   stylePreference: number;
+  recommendationReason: string;
 }
 
 export interface UserRecommendationsResponse {
   user: DemoUser;
+  savedToDb: boolean;
+  persistenceNotice: string;
+  hasPreferences: boolean;
   total: number;
   items: RecommendedArtwork[];
 }
@@ -168,14 +175,37 @@ export interface UserCollection {
   name: string;
   description: string | null;
   artworkCount: number;
+  coverImages: string[];
   artworks: ArtworkSummary[];
+}
+
+export interface CollectionBrief {
+  id: string;
+  name: string;
+  description: string | null;
+  artworkCount: number;
+  artworkIds: string[];
+  coverImages: string[];
 }
 
 export interface UserArchiveResponse {
   user: DemoUser;
+  savedToDb: boolean;
+  persistenceNotice: string;
   totalCollections: number;
   totalSavedArtworks: number;
   collections: UserCollection[];
+}
+
+export interface MeStateResponse {
+  mode: 'guest' | 'user';
+  user: DemoUser;
+  email: string | null;
+  savedToDb: boolean;
+  persistenceNotice: string;
+  hasCompletedTasteTest: boolean;
+  likedArtworkIds: string[];
+  collections: CollectionBrief[];
 }
 
 export interface TasteTestArtwork {
@@ -203,7 +233,8 @@ export interface TasteTestStartResponse {
 export interface TasteTestResultResponse {
   savedToDb: boolean;
   saveNotice: string;
-  demoUser: DemoUser | null;
+  mode: 'guest' | 'user';
+  demoUser: DemoUser;
   selectedArtworks: ArtworkSummary[];
   colorPreferences: PreferenceItem[];
   emotionPreferences: PreferenceItem[];
