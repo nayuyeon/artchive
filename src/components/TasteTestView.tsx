@@ -668,12 +668,6 @@ export const TasteTestView: React.FC<TasteTestViewProps> = ({
         </div>
 
         <div className="flex flex-wrap items-center gap-4">
-          {!meetsMinimum && (
-            <span className="text-xs text-[#6B6861]">
-              결과를 보려면 {minSelections - selectedIds.length}개 더 선택해 주세요.
-            </span>
-          )}
-
           {!isLastStep ? (
             <button
               type="button"
