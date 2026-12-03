@@ -41,6 +41,7 @@ export const ExploreView: React.FC<ExploreViewProps> = ({
   const [emotionMinPercent, setEmotionMinPercent] = useState(20);
   const [styleId, setStyleId] = useState('');
   const [museumId, setMuseumId] = useState('');
+  const [onlyVerified, setOnlyVerified] = useState(true);
 
   const [items, setItems] = useState<ArtworkSummary[]>([]);
   const [total, setTotal] = useState(0);
@@ -89,6 +90,7 @@ export const ExploreView: React.FC<ExploreViewProps> = ({
         }
         if (styleId) params.set('styleId', styleId);
         if (museumId) params.set('museumId', museumId);
+        params.set('onlyVerified', onlyVerified ? 'true' : 'false');
 
         const res = await fetch(`/api/artworks?${params.toString()}`);
         if (!res.ok) {
@@ -108,7 +110,7 @@ export const ExploreView: React.FC<ExploreViewProps> = ({
         setLoadingMore(false);
       }
     },
-    [appliedQuery, colorFamily, emotionId, emotionMinPercent, styleId, museumId]
+    [appliedQuery, colorFamily, emotionId, emotionMinPercent, styleId, museumId, onlyVerified]
   );
 
   useEffect(() => {
@@ -341,18 +343,56 @@ export const ExploreView: React.FC<ExploreViewProps> = ({
           </div>
         )}
 
-        {/* Results Counter & Reset */}
-        <div className="flex items-center justify-between text-xs text-[#6B6861]">
-          <p className="tabular-nums">
-            {loading
-              ? '작품을 불러오는 중입니다...'
-              : `검색 결과 ${total.toLocaleString('ko-KR')}점`}
-          </p>
+        {/* View Mode Toggle, Results Counter & Reset */}
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pt-1">
+          <div className="flex flex-wrap items-center gap-3">
+            <div
+              role="group"
+              aria-label="작품 표시 모드"
+              className="inline-flex border border-[#E4DFD5] bg-[#FFFFFF]"
+            >
+              <button
+                type="button"
+                aria-pressed={onlyVerified}
+                onClick={() => setOnlyVerified(true)}
+                className={`px-3.5 py-1.5 text-xs font-medium transition-colors whitespace-nowrap cursor-pointer ${
+                  onlyVerified
+                    ? 'bg-[#141413] text-[#FBF9F5]'
+                    : 'text-[#5C5852] hover:text-[#141413]'
+                }`}
+              >
+                이미지 감상 모드
+              </button>
+              <button
+                type="button"
+                aria-pressed={!onlyVerified}
+                onClick={() => setOnlyVerified(false)}
+                className={`px-3.5 py-1.5 text-xs font-medium border-l border-[#E4DFD5] transition-colors whitespace-nowrap cursor-pointer ${
+                  !onlyVerified
+                    ? 'bg-[#141413] text-[#FBF9F5]'
+                    : 'text-[#5C5852] hover:text-[#141413]'
+                }`}
+              >
+                전체 작품 보기
+              </button>
+            </div>
+
+            <p className="text-xs text-[#6B6861] tabular-nums">
+              {loading
+                ? '작품을 불러오는 중입니다...'
+                : `검색 결과 ${total.toLocaleString('ko-KR')}점 · ${
+                    onlyVerified
+                      ? '이미지 이용 조건이 확인된 작품만 표시'
+                      : '이용 조건 미확인 작품 포함 전체 아카이브'
+                  }`}
+            </p>
+          </div>
+
           {hasActiveFilters && (
             <button
               type="button"
               onClick={resetFilters}
-              className="inline-flex items-center gap-1.5 text-xs text-[#141413] hover:underline underline-offset-4 cursor-pointer"
+              className="inline-flex items-center gap-1.5 text-xs text-[#141413] hover:underline underline-offset-4 self-start sm:self-auto cursor-pointer"
             >
               <RotateCcw className="w-3 h-3" />
               <span>필터 초기화</span>
@@ -392,17 +432,30 @@ export const ExploreView: React.FC<ExploreViewProps> = ({
             조건에 맞는 작품이 없습니다
           </p>
           <p className="text-sm text-[#6B6861] mb-6">
-            검색어나 색상·감정 기준 비율·사조·미술관 필터를 조정해 보세요.
+            {onlyVerified
+              ? '검색어나 필터를 조정하거나 전체 작품 보기로 전환해 보세요.'
+              : '검색어나 색상·감정 기준 비율·사조·미술관 필터를 조정해 보세요.'}
           </p>
-          {hasActiveFilters && (
-            <button
-              type="button"
-              onClick={resetFilters}
-              className="px-5 py-2.5 text-xs font-medium bg-[#141413] text-[#FBF9F5] hover:bg-[#2A2927] transition-colors cursor-pointer"
-            >
-              전체 작품 보기
-            </button>
-          )}
+          <div className="flex flex-wrap items-center justify-center gap-3">
+            {onlyVerified && (
+              <button
+                type="button"
+                onClick={() => setOnlyVerified(false)}
+                className="px-5 py-2.5 text-xs font-medium border border-[#141413] text-[#141413] bg-[#FFFFFF] hover:bg-[#F4F0E8] transition-colors cursor-pointer"
+              >
+                전체 작품 보기
+              </button>
+            )}
+            {hasActiveFilters && (
+              <button
+                type="button"
+                onClick={resetFilters}
+                className="px-5 py-2.5 text-xs font-medium bg-[#141413] text-[#FBF9F5] hover:bg-[#2A2927] transition-colors cursor-pointer"
+              >
+                필터 초기화
+              </button>
+            )}
+          </div>
         </div>
       ) : (
         <>

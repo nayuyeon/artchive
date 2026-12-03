@@ -101,7 +101,7 @@ export const ForYouView: React.FC<ForYouViewProps> = ({
           </h1>
           <p className="text-sm text-[#5C5852] mt-2 max-w-2xl">
             <strong className="text-[#141413]">{data.user.displayName}</strong>님의 취향과 작품의
-            색감·감정·사조 데이터를 SQL로 매칭해 추천합니다. 이미 좋아요를 누른 작품은 제외됩니다.
+            색감·감정·사조 데이터를 SQL로 매칭해 이미지 이용 조건이 확인된 작품을 우선 추천합니다. 이미 좋아요를 누른 작품은 제외됩니다.
           </p>
         </div>
 

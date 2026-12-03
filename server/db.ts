@@ -15,6 +15,7 @@ import type {
   FilterOption,
   FiltersResponse,
   HealthResponse,
+  ImageVerificationStatus,
   PreferenceItem,
   PublicCollectionDetail,
   PublicCollectionSort,
@@ -75,10 +76,10 @@ const CANONICAL_COLOR_FAMILY_SET = new Set<string>(
 );
 
 /**
- * Exact normalized allowlist for image_license.
+ * Exact normalized allowlist for unconditional image_license values.
  * Substring matching is intentionally prohibited.
  */
-const ALLOWED_IMAGE_LICENSES = new Set<string>([
+const UNCONDITIONAL_IMAGE_LICENSES = new Set<string>([
   'public domain',
   'cc0',
   'cc0 1.0',
@@ -88,6 +89,15 @@ const ALLOWED_IMAGE_LICENSES = new Set<string>([
   'no copyright',
   'public domain mark',
   'pdm',
+]);
+
+/**
+ * ShareAlike / Attribution licenses permitted ONLY when valid image_url,
+ * source_url, and artist attribution metadata are all present.
+ */
+const ATTRIBUTION_SHAREALIKE_LICENSES = new Set<string>([
+  'cc by sa 4.0',
+  'creative commons attribution sharealike 4.0',
 ]);
 
 function safeIdent(name: string): string {
@@ -102,22 +112,99 @@ function normalizeLicense(raw: unknown): string {
   return raw.trim().toLowerCase().replace(/[\s_-]+/g, ' ');
 }
 
-function evaluateImageLicense(rawLicense: unknown): {
+function evaluateImageLicense(
+  rawLicense: unknown,
+  context?: {
+    sourceUrl?: string | null;
+    artistName?: unknown;
+    allowAttributionLicense?: boolean;
+  }
+): {
   verified: boolean;
   label: string | null;
+  requiresAttribution: boolean;
+  missingAttribution: boolean;
 } {
   if (rawLicense == null) {
-    return { verified: false, label: null };
+    return {
+      verified: false,
+      label: null,
+      requiresAttribution: false,
+      missingAttribution: false,
+    };
   }
   const rawStr = String(rawLicense).trim();
   if (!rawStr) {
-    return { verified: false, label: null };
+    return {
+      verified: false,
+      label: null,
+      requiresAttribution: false,
+      missingAttribution: false,
+    };
   }
   const normalized = normalizeLicense(rawStr);
+  if (UNCONDITIONAL_IMAGE_LICENSES.has(normalized)) {
+    return {
+      verified: true,
+      label: rawStr,
+      requiresAttribution: false,
+      missingAttribution: false,
+    };
+  }
+  if (ATTRIBUTION_SHAREALIKE_LICENSES.has(normalized)) {
+    if (!context?.allowAttributionLicense) {
+      return {
+        verified: false,
+        label: rawStr,
+        requiresAttribution: true,
+        missingAttribution: true,
+      };
+    }
+    const hasSource = Boolean(context.sourceUrl);
+    const artistStr = context.artistName != null ? String(context.artistName).trim() : '';
+    const hasArtist = artistStr.length > 0 && artistStr.toLowerCase() !== 'unknown artist';
+    const ok = hasSource && hasArtist;
+    return {
+      verified: ok,
+      label: rawStr,
+      requiresAttribution: true,
+      missingAttribution: !ok,
+    };
+  }
   return {
-    verified: ALLOWED_IMAGE_LICENSES.has(normalized),
+    verified: false,
     label: rawStr,
+    requiresAttribution: false,
+    missingAttribution: false,
   };
+}
+
+function verifiedArtworkSqlCondition(s: ReturnType<typeof resolveSchemaCols>): string {
+  if (!s.awLicense) {
+    return '0 = 1';
+  }
+  const imgUrlCol = `a.${safeIdent(s.awImageUrl)}`;
+  const rawImgValid = `(${imgUrlCol} IS NOT NULL AND TRIM(${imgUrlCol}) <> '' AND (LOWER(TRIM(${imgUrlCol})) LIKE 'https://%' OR LOWER(TRIM(${imgUrlCol})) LIKE 'http://%'))`;
+
+  const licCol = `a.${safeIdent(s.awLicense)}`;
+  const normLic = `LOWER(REPLACE(REPLACE(REPLACE(TRIM(${licCol}), '_', ' '), '-', ' '), '  ', ' '))`;
+  const unconditionalList = Array.from(UNCONDITIONAL_IMAGE_LICENSES)
+    .map((l) => `'${l}'`)
+    .join(', ');
+  const unconditionalExpr = `${normLic} IN (${unconditionalList})`;
+
+  let ccBySaExpr = '0 = 1';
+  if (s.awSourceUrl) {
+    const srcCol = `a.${safeIdent(s.awSourceUrl)}`;
+    const validSrc = `(${srcCol} IS NOT NULL AND TRIM(${srcCol}) <> '' AND (LOWER(TRIM(${srcCol})) LIKE 'https://%' OR LOWER(TRIM(${srcCol})) LIKE 'http://%'))`;
+    const validArtist = `(ar.${safeIdent(s.artistName)} IS NOT NULL AND TRIM(ar.${safeIdent(s.artistName)}) <> '' AND LOWER(TRIM(ar.${safeIdent(s.artistName)})) <> 'unknown artist')`;
+    const saList = Array.from(ATTRIBUTION_SHAREALIKE_LICENSES)
+      .map((l) => `'${l}'`)
+      .join(', ');
+    ccBySaExpr = `(${normLic} IN (${saList}) AND ${validSrc} AND ${validArtist})`;
+  }
+
+  return `(${rawImgValid} AND (${unconditionalExpr} OR ${ccBySaExpr}))`;
 }
 
 export function getEnvStatus(): {
@@ -666,10 +753,25 @@ function mapRowToArtworkSummary(
   emotionsMap: Map<string, ArtworkEmotion>
 ): ArtworkSummary {
   const id = String(row.artwork_id);
-  const license = evaluateImageLicense(row.image_license);
   const rawImg = sanitizeHttpUrl(row.image_url);
   const sourceUrl = sanitizeHttpUrl(row.source_url);
+  const license = evaluateImageLicense(row.image_license, {
+    sourceUrl,
+    artistName: row.artist_name,
+    allowAttributionLicense: true,
+  });
   const years = formatYearDisplay(row.creation_year_start, row.creation_year_end);
+
+  let imageStatus: ImageVerificationStatus;
+  if (license.verified && rawImg !== null) {
+    imageStatus = 'verified';
+  } else if (license.missingAttribution) {
+    imageStatus = 'missing_attribution';
+  } else if (license.verified && rawImg === null) {
+    imageStatus = 'missing_url';
+  } else {
+    imageStatus = 'license_unverified';
+  }
 
   return {
     id,
@@ -682,10 +784,12 @@ function mapRowToArtworkSummary(
     museumName: row.museum_name ? String(row.museum_name) : null,
     styleId: row.art_style_id != null ? String(row.art_style_id) : null,
     styleName: row.style_name ? String(row.style_name) : null,
-    imageUrl: license.verified ? rawImg : null,
+    imageUrl: imageStatus === 'verified' ? rawImg : null,
     sourceUrl,
-    rightsVerified: license.verified && rawImg !== null,
+    rightsVerified: imageStatus === 'verified',
     imageLicense: license.label,
+    imageStatus,
+    requiresAttribution: license.requiresAttribution,
     isOnView: parseOptionalBool(row.is_on_view),
     gallery: row.gallery != null && String(row.gallery).trim() ? String(row.gallery).trim() : null,
     colors: colorsMap.get(id) ?? [],
@@ -728,6 +832,7 @@ export interface ArtworkQueryOptions {
   emotionId?: string;
   emotionMinRatio?: number;
   colorFamily?: string;
+  onlyVerified?: boolean;
   page?: number;
   limit?: number;
 }
@@ -737,8 +842,13 @@ export async function queryArtworks(options: ArtworkQueryOptions): Promise<Artwo
   const registry = await getSchemaRegistry(dbPool);
   const s = resolveSchemaCols(registry);
 
+  const onlyVerified = options.onlyVerified !== false;
   const whereParts: string[] = [];
   const params: (string | number)[] = [];
+
+  if (onlyVerified) {
+    whereParts.push(verifiedArtworkSqlCondition(s));
+  }
 
   const q = options.q?.trim();
   if (q) {
@@ -837,6 +947,7 @@ export async function queryArtworks(options: ArtworkQueryOptions): Promise<Artwo
     page,
     limit,
     hasMore: offset + items.length < total,
+    onlyVerified,
   };
 }
 
@@ -947,7 +1058,7 @@ export async function getArtworkDetail(artworkId: string): Promise<ArtworkDetail
        WHERE a.${safeIdent(s.awId)} <> ?
          AND EXISTS (SELECT 1 FROM artwork_color ac2 WHERE ac2.${safeIdent(s.colAid)} = a.${safeIdent(s.awId)})
          AND EXISTS (SELECT 1 FROM artwork_emotion_ratio aer2 WHERE aer2.${safeIdent(s.rvAid)} = a.${safeIdent(s.awId)})
-       ORDER BY total_similarity DESC, a.${safeIdent(s.awId)} ASC
+       ORDER BY CASE WHEN ${verifiedArtworkSqlCondition(s)} THEN 0 ELSE 1 END ASC, total_similarity DESC, a.${safeIdent(s.awId)} ASC
        LIMIT 10`,
       [
         id,
@@ -993,7 +1104,7 @@ export async function getArtworkDetail(artworkId: string): Promise<ArtworkDetail
        FROM artwork a
        INNER JOIN emotion_sim es ON es.artwork_id = a.${safeIdent(s.awId)}
        ${artworkJoins(s)}
-       ORDER BY es.emotion_overlap DESC, a.${safeIdent(s.awId)} ASC
+       ORDER BY CASE WHEN ${verifiedArtworkSqlCondition(s)} THEN 0 ELSE 1 END ASC, es.emotion_overlap DESC, a.${safeIdent(s.awId)} ASC
        LIMIT 10`,
       [id, id]
     );
@@ -1598,7 +1709,7 @@ export async function getDbUserRecommendations(
          WHERE uf.${safeIdent(s.fbArtworkId)} = a.${safeIdent(s.awId)}
            AND uf.${safeIdent(s.fbUserId)} = ?
        )
-     ORDER BY recommendation_score DESC, a.${safeIdent(s.awId)} ASC
+     ORDER BY CASE WHEN ${verifiedArtworkSqlCondition(s)} THEN 0 ELSE 1 END ASC, recommendation_score DESC, a.${safeIdent(s.awId)} ASC
      LIMIT ?`,
     [prefDivisor, userId, prefDivisor, userId, prefDivisor, userId, userId, limit]
   );
@@ -1778,7 +1889,7 @@ async function computeSessionRecommendations(
      WHERE a.${safeIdent(s.awId)} NOT IN (${placeholders})
        AND EXISTS (SELECT 1 FROM artwork_color ac2 WHERE ac2.${safeIdent(s.colAid)} = a.${safeIdent(s.awId)})
        AND EXISTS (SELECT 1 FROM artwork_emotion_ratio aer2 WHERE aer2.${safeIdent(s.rvAid)} = a.${safeIdent(s.awId)})
-     ORDER BY recommendation_score DESC, a.${safeIdent(s.awId)} ASC
+     ORDER BY CASE WHEN ${verifiedArtworkSqlCondition(s)} THEN 0 ELSE 1 END ASC, recommendation_score DESC, a.${safeIdent(s.awId)} ASC
      LIMIT ?`,
     [...artworkIds, ...artworkIds, ...artworkIds, ...artworkIds, limit]
   );

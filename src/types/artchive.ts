@@ -75,6 +75,12 @@ export interface ArtworkEmotion {
   ratio: number;
 }
 
+export type ImageVerificationStatus =
+  | 'verified'
+  | 'missing_url'
+  | 'missing_attribution'
+  | 'license_unverified';
+
 export interface ArtworkSummary {
   id: string;
   title: string;
@@ -90,6 +96,8 @@ export interface ArtworkSummary {
   sourceUrl: string | null;
   rightsVerified: boolean;
   imageLicense: string | null;
+  imageStatus?: ImageVerificationStatus;
+  requiresAttribution?: boolean;
   isOnView: boolean | null;
   gallery: string | null;
   colors: ArtworkColor[];
@@ -125,6 +133,7 @@ export interface ArtworksListResponse {
   page: number;
   limit: number;
   hasMore: boolean;
+  onlyVerified: boolean;
 }
 
 export interface DemoUser {

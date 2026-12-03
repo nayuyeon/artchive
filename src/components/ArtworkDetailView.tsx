@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { ArrowLeft, ExternalLink, Heart, Bookmark } from 'lucide-react';
+import { ArrowLeft, ExternalLink, Heart, Bookmark, RotateCw } from 'lucide-react';
 import type { ArtworkDetail, ArtworkSummary } from '../types/artchive';
 import { ArtworkCard } from './ArtworkCard';
 
@@ -159,6 +159,9 @@ export const ArtworkDetailView: React.FC<ArtworkDetailViewProps> = ({
               <figcaption className="mt-3 flex flex-wrap items-center justify-between gap-2 text-xs text-[#6B6861]">
                 <span>
                   {detail.title} · {detail.artistName}
+                  {detail.requiresAttribution && detail.imageLicense
+                    ? ` · ${detail.imageLicense}`
+                    : ''}
                 </span>
                 {detail.sourceUrl && (
                   <a
@@ -167,7 +170,11 @@ export const ArtworkDetailView: React.FC<ArtworkDetailViewProps> = ({
                     rel="noopener noreferrer"
                     className="inline-flex items-center gap-1 text-[#141413] underline underline-offset-4 hover:text-[#1E3A5F]"
                   >
-                    <span>공식 미술관 작품 페이지</span>
+                    <span>
+                      {detail.requiresAttribution
+                        ? '공식 미술관 출처 페이지'
+                        : '공식 미술관 작품 페이지'}
+                    </span>
                     <ExternalLink className="w-3 h-3" />
                   </a>
                 )}
@@ -177,18 +184,39 @@ export const ArtworkDetailView: React.FC<ArtworkDetailViewProps> = ({
             <div className="bg-[#F4F0E8] border border-[#E4DFD5] p-8 sm:p-12 flex flex-col justify-between min-h-[360px]">
               <div>
                 <p className="text-xs tracking-widest text-[#6B6861] mb-3">
-                  IMAGE RIGHTS VERIFICATION
+                  {imgFailed ? 'IMAGE LOAD FAILURE' : 'IMAGE RIGHTS VERIFICATION'}
                 </p>
                 <h2 className="font-editorial text-2xl sm:text-3xl font-medium text-[#141413] mb-3">
-                  {imgFailed ? '이미지를 불러올 수 없습니다' : '이미지 이용 조건이 확인되지 않았습니다'}
+                  {imgFailed
+                    ? '외부 이미지를 불러오지 못했습니다'
+                    : detail.imageStatus === 'missing_attribution'
+                      ? 'CC BY-SA 4.0 표시 조건이 충족되지 않았습니다'
+                      : detail.imageStatus === 'missing_url'
+                        ? '등록된 이미지 주소가 없습니다'
+                        : '이미지 이용 조건이 확인되지 않았습니다'}
                 </h2>
                 <p className="text-sm text-[#5C5852] leading-relaxed max-w-lg">
-                  ARTCHIVE는 확인된 허용 라이선스(Public Domain, CC0 등)가 검증된 작품 이미지만 표시합니다.
-                  원본 이미지는 소장 미술관의 공식 작품 페이지에서 직접 확인하실 수 있습니다.
+                  {imgFailed
+                    ? `허용 라이선스(${detail.imageLicense || '확인됨'})가 확인된 작품이지만 외부 미술관 이미지 서버 응답 오류로 이미지를 표시하지 못했습니다. 다시 시도하거나 공식 미술관 작품 페이지에서 직접 확인해 주세요.`
+                    : detail.imageStatus === 'missing_attribution'
+                      ? 'CC BY-SA 4.0 작품은 저작자 표시와 실제 출처 링크가 모두 확인된 경우에만 이미지를 표시합니다.'
+                      : detail.imageStatus === 'missing_url'
+                        ? '허용 라이선스가 확인된 작품이나 데이터베이스에 이미지 URL이 등록되어 있지 않습니다.'
+                        : `ARTCHIVE는 허용 라이선스(Public Domain, CC0, 출처 확인된 CC BY-SA 4.0)가 검증된 작품 이미지만 표시합니다. 현재 라이선스 상태(${detail.imageLicense || '미확인'})에 따라 원본 이미지는 소장 미술관의 공식 작품 페이지에서 직접 확인하실 수 있습니다.`}
                 </p>
               </div>
 
-              <div className="pt-8 mt-8 border-t border-[#E4DFD5]">
+              <div className="pt-8 mt-8 border-t border-[#E4DFD5] flex flex-wrap items-center gap-3">
+                {imgFailed && (
+                  <button
+                    type="button"
+                    onClick={() => setImgFailed(false)}
+                    className="inline-flex items-center gap-2 px-5 py-2.5 border border-[#141413] bg-[#FFFFFF] text-[#141413] text-xs font-medium hover:bg-[#FBF9F5] transition-colors cursor-pointer"
+                  >
+                    <RotateCw className="w-3.5 h-3.5" />
+                    <span>이미지 다시 불러오기</span>
+                  </button>
+                )}
                 {detail.sourceUrl ? (
                   <a
                     href={detail.sourceUrl}

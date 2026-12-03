@@ -271,6 +271,18 @@ async function startServer() {
         typeof req.query.colorFamily === 'string' && req.query.colorFamily.trim()
           ? req.query.colorFamily.trim().slice(0, 32)
           : undefined;
+      const onlyVerifiedRaw =
+        typeof req.query.onlyVerified === 'string'
+          ? req.query.onlyVerified.trim().toLowerCase()
+          : undefined;
+      const viewModeRaw =
+        typeof req.query.viewMode === 'string'
+          ? req.query.viewMode.trim().toLowerCase()
+          : undefined;
+      const onlyVerified =
+        onlyVerifiedRaw === 'false' || onlyVerifiedRaw === '0' || viewModeRaw === 'all'
+          ? false
+          : true;
       const pageRaw = typeof req.query.page === 'string' ? Number.parseInt(req.query.page, 10) : 1;
       const limitRaw = typeof req.query.limit === 'string' ? Number.parseInt(req.query.limit, 10) : 25;
 
@@ -281,6 +293,7 @@ async function startServer() {
         emotionId,
         emotionMinRatio,
         colorFamily,
+        onlyVerified,
         page: Number.isFinite(pageRaw) ? pageRaw : 1,
         limit: Number.isFinite(limitRaw) ? limitRaw : 25,
       });

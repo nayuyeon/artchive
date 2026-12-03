@@ -1,5 +1,5 @@
-import React, { useState } from 'react';
-import { Bookmark, ExternalLink, Heart } from 'lucide-react';
+import React, { useEffect, useState } from 'react';
+import { Bookmark, ExternalLink, Heart, RotateCw } from 'lucide-react';
 import type { ArtworkSummary } from '../types/artchive';
 
 interface ArtworkCardProps {
@@ -35,6 +35,11 @@ export const ArtworkCard: React.FC<ArtworkCardProps> = ({
   recommendationBreakdown,
 }) => {
   const [imgFailed, setImgFailed] = useState(false);
+
+  useEffect(() => {
+    setImgFailed(false);
+  }, [artwork.imageUrl]);
+
   const canShowImage = artwork.rightsVerified && Boolean(artwork.imageUrl) && !imgFailed;
   const hasActions = Boolean(onToggleLike || onOpenSaveModal);
   const keepActionsVisible = isLiked || isSaved;
@@ -178,7 +183,13 @@ export const ArtworkCard: React.FC<ArtworkCardProps> = ({
 
           <div>
             <p className="text-[11px] tracking-widest text-[#6B6861] mb-2">
-              {imgFailed ? '이미지 로드 불가' : '이미지 이용 조건 미확인'}
+              {imgFailed
+                ? '이미지 로드 실패'
+                : artwork.imageStatus === 'missing_attribution'
+                  ? 'CC BY-SA 4.0 조건 미충족'
+                  : artwork.imageStatus === 'missing_url'
+                    ? '이미지 URL 미등록'
+                    : '이미지 이용 조건 미확인'}
             </p>
             <p className="font-editorial text-lg font-medium text-[#141413] leading-snug">
               {artwork.title}
@@ -186,24 +197,45 @@ export const ArtworkCard: React.FC<ArtworkCardProps> = ({
             <p className="text-xs text-[#5C5852] mt-1">{artwork.artistName}</p>
           </div>
 
-          <div className="pt-4 mt-4 border-t border-[#E4DFD5]">
-            <p className="text-xs text-[#6B6861] leading-relaxed mb-2.5">
-              이용 조건이 확인된 작품 이미지만 표시합니다.
+          <div className="pt-4 mt-4 border-t border-[#E4DFD5] space-y-2">
+            <p className="text-xs text-[#6B6861] leading-relaxed">
+              {imgFailed
+                ? `허용 라이선스(${artwork.imageLicense || '확인됨'}) 작품이지만 외부 이미지 서버 응답 오류로 불러오지 못했습니다.`
+                : artwork.imageStatus === 'missing_attribution'
+                  ? 'CC BY-SA 4.0 표기에 필요한 저작자 또는 공식 출처 링크가 부족해 표시하지 않습니다.'
+                  : artwork.imageStatus === 'missing_url'
+                    ? '허용 라이선스 작품이나 등록된 이미지 주소가 없습니다.'
+                    : '허용 라이선스(Public Domain · CC0 등)가 확인된 작품 이미지만 표시합니다.'}
             </p>
-            {artwork.sourceUrl ? (
-              <a
-                href={artwork.sourceUrl}
-                target="_blank"
-                rel="noopener noreferrer"
-                onClick={(e) => e.stopPropagation()}
-                className="inline-flex items-center gap-1.5 text-xs font-medium text-[#141413] underline underline-offset-4 hover:text-[#1E3A5F]"
-              >
-                <span>공식 작품 페이지</span>
-                <ExternalLink className="w-3 h-3" />
-              </a>
-            ) : (
-              <span className="text-xs text-[#8A847B]">공식 페이지 링크 없음</span>
-            )}
+            <div className="flex flex-wrap items-center gap-3">
+              {imgFailed && (
+                <button
+                  type="button"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    setImgFailed(false);
+                  }}
+                  className="inline-flex items-center gap-1 text-xs font-medium text-[#141413] underline underline-offset-4 hover:text-[#1E3A5F] cursor-pointer"
+                >
+                  <RotateCw className="w-3 h-3" />
+                  <span>다시 불러오기</span>
+                </button>
+              )}
+              {artwork.sourceUrl ? (
+                <a
+                  href={artwork.sourceUrl}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  onClick={(e) => e.stopPropagation()}
+                  className="inline-flex items-center gap-1.5 text-xs font-medium text-[#141413] underline underline-offset-4 hover:text-[#1E3A5F]"
+                >
+                  <span>공식 작품 페이지</span>
+                  <ExternalLink className="w-3 h-3" />
+                </a>
+              ) : (
+                <span className="text-xs text-[#8A847B]">공식 페이지 링크 없음</span>
+              )}
+            </div>
           </div>
         </div>
       )}
@@ -280,6 +312,28 @@ export const ArtworkCard: React.FC<ArtworkCardProps> = ({
         {artwork.topEmotion && (
           <p className="text-[11px] text-[#5C5852] tabular-nums pt-0.5">
             주요 감정 {artwork.topEmotion.nameKr} {formatPercent(artwork.topEmotion.ratio)}
+          </p>
+        )}
+
+        {canShowImage && artwork.requiresAttribution && artwork.imageLicense && (
+          <p className="text-[11px] text-[#5C5852] pt-0.5 flex flex-wrap items-center gap-x-1.5 gap-y-0.5">
+            <span>{artwork.imageLicense}</span>
+            <span aria-hidden="true">·</span>
+            <span>저작자 {artwork.artistName}</span>
+            {artwork.sourceUrl && (
+              <>
+                <span aria-hidden="true">·</span>
+                <a
+                  href={artwork.sourceUrl}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  onClick={(e) => e.stopPropagation()}
+                  className="underline underline-offset-4 text-[#141413] hover:text-[#1E3A5F]"
+                >
+                  출처 보기
+                </a>
+              </>
+            )}
           </p>
         )}
 
