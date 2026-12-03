@@ -1,0 +1,212 @@
+export interface EnvPresence {
+  TIDB_HOST: boolean;
+  TIDB_PORT: boolean;
+  TIDB_USER: boolean;
+  TIDB_PASSWORD: boolean;
+  TIDB_DATABASE: boolean;
+}
+
+export interface ArchiveCounts {
+  artworks: number;
+  artists: number;
+  museums: number;
+  styles: number;
+  emotions: number;
+  colors: number;
+}
+
+export interface HealthResponse {
+  status: 'ok' | 'unconfigured' | 'error';
+  configured: boolean;
+  connected: boolean;
+  tlsVerified: boolean;
+  missingEnv: string[];
+  envStatus: EnvPresence;
+  counts: ArchiveCounts | null;
+  error: string | null;
+}
+
+export type ColorFamilyKey =
+  | 'red'
+  | 'orange'
+  | 'yellow'
+  | 'green'
+  | 'cyan'
+  | 'blue'
+  | 'purple'
+  | 'magenta'
+  | 'neutral';
+
+export interface FilterOption {
+  id: string;
+  name: string;
+  subLabel?: string | null;
+}
+
+export interface ColorFamilyOption {
+  id: ColorFamilyKey;
+  name: string;
+  swatchHex: string;
+}
+
+export interface FiltersResponse {
+  museums: FilterOption[];
+  styles: FilterOption[];
+  emotions: FilterOption[];
+  colorFamilies: ColorFamilyOption[];
+}
+
+export interface ArtworkColor {
+  rank: number;
+  hex: string;
+  hue: number | null;
+  saturation: number | null;
+  lightness: number | null;
+  /** Raw 0..1 color_ratio from artwork_color */
+  ratio: number;
+  colorFamily: string | null;
+}
+
+export interface ArtworkEmotion {
+  emotionId: string;
+  name: string;
+  nameKr: string;
+  /** Raw 0..1 emotion_ratio from artwork_emotion_ratio */
+  ratio: number;
+}
+
+export interface ArtworkSummary {
+  id: string;
+  title: string;
+  artistName: string;
+  creationYearStart: number | null;
+  creationYearEnd: number | null;
+  yearDisplay: string | null;
+  museumId: string | null;
+  museumName: string | null;
+  styleId: string | null;
+  styleName: string | null;
+  imageUrl: string | null;
+  sourceUrl: string | null;
+  rightsVerified: boolean;
+  imageLicense: string | null;
+  isOnView: boolean | null;
+  gallery: string | null;
+  colors: ArtworkColor[];
+  topEmotion: ArtworkEmotion | null;
+  /** Present on combined SQL similarity results or personalized recommendations (0..100) */
+  similarityScore?: number | null;
+  colorSimilarity?: number | null;
+  emotionSimilarity?: number | null;
+  styleMatch?: boolean | null;
+  styleScore?: number | null;
+  /** Present on emotion-only fallback recommendations (0..100) */
+  emotionOverlapScore?: number | null;
+}
+
+export interface ArtworkColorStats {
+  averageSaturation: number | null;
+  averageLightness: number | null;
+}
+
+export type SimilarityMode = 'combined' | 'emotion_only' | 'none';
+
+export interface ArtworkDetail extends ArtworkSummary {
+  artistMeta: string | null;
+  emotions: ArtworkEmotion[];
+  colorStats: ArtworkColorStats | null;
+  similarityMode: SimilarityMode;
+  similarArtworks: ArtworkSummary[];
+}
+
+export interface ArtworksListResponse {
+  items: ArtworkSummary[];
+  total: number;
+  page: number;
+  limit: number;
+  hasMore: boolean;
+}
+
+export interface DemoUser {
+  userId: number;
+  username: string;
+  displayName: string;
+}
+
+export interface PreferenceItem {
+  value: string;
+  label: string;
+  subLabel?: string | null;
+  swatchHex?: string | null;
+  /** Normalized 0..1 score */
+  score: number;
+}
+
+export interface UserTasteResponse {
+  user: DemoUser;
+  colorPreferences: PreferenceItem[];
+  emotionPreferences: PreferenceItem[];
+  stylePreferences: PreferenceItem[];
+  likedArtworks: ArtworkSummary[];
+}
+
+export interface RecommendedArtwork extends ArtworkSummary {
+  recommendationScore: number;
+  colorSimilarity: number;
+  emotionSimilarity: number;
+  stylePreference: number;
+}
+
+export interface UserRecommendationsResponse {
+  user: DemoUser;
+  total: number;
+  items: RecommendedArtwork[];
+}
+
+export interface UserCollection {
+  id: string;
+  name: string;
+  description: string | null;
+  artworkCount: number;
+  artworks: ArtworkSummary[];
+}
+
+export interface UserArchiveResponse {
+  user: DemoUser;
+  totalCollections: number;
+  totalSavedArtworks: number;
+  collections: UserCollection[];
+}
+
+export interface TasteTestArtwork {
+  id: string;
+  title: string;
+  artistName: string;
+  yearDisplay: string | null;
+  museumName: string | null;
+  imageUrl: string;
+}
+
+export interface TasteTestStep {
+  stepNumber: number;
+  promptTitle: string;
+  promptSubtitle: string;
+  artworks: TasteTestArtwork[];
+}
+
+export interface TasteTestStartResponse {
+  sessionToken: string;
+  steps: TasteTestStep[];
+  minSelections: number;
+}
+
+export interface TasteTestResultResponse {
+  savedToDb: boolean;
+  saveNotice: string;
+  demoUser: DemoUser | null;
+  selectedArtworks: ArtworkSummary[];
+  colorPreferences: PreferenceItem[];
+  emotionPreferences: PreferenceItem[];
+  stylePreferences: PreferenceItem[];
+  recommendations: RecommendedArtwork[];
+}

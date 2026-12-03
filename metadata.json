@@ -1,0 +1,6 @@
+{
+  "name": "ARTCHIVE",
+  "description": "개인 미술 취향 기반 작품 탐색 및 컬렉션 아카이브 서비스",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
