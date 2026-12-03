@@ -169,177 +169,8 @@ export const MyTasteView: React.FC<MyTasteViewProps> = ({
         </div>
       ) : (
         <>
-          {/* 3 Preference Visualizations: Color, Emotion, Art Style */}
-          <div className="grid grid-cols-1 lg:grid-cols-3 gap-8 mb-14">
-            {/* 1. Color Preference */}
-            <div className="border border-[#E4DFD5] bg-[#FFFFFF] p-6 flex flex-col justify-between">
-              <div>
-                <p className="text-[11px] tracking-widest text-[#6B6861] mb-1">COLOR PREFERENCE</p>
-                <h2 className="font-editorial text-2xl font-semibold text-[#141413] mb-2">
-                  색감 취향
-                </h2>
-                <p className="text-xs text-[#6B6861] mb-5 leading-relaxed">
-                  좋아하는 작품들에서 추출된 주요 색상 계열이 차지하는 비율입니다.
-                </p>
-
-                {data.colorPreferences.length > 0 ? (
-                  <>
-                    <div
-                      className="flex h-6 w-full overflow-hidden border border-[#E4DFD5] mb-6"
-                      aria-label="선호 색감 팔레트 비율"
-                    >
-                      {data.colorPreferences.map((cp) => (
-                        <div
-                          key={cp.value}
-                          style={{
-                            backgroundColor: cp.swatchHex || '#7A766F',
-                            flexGrow: cp.score > 0 ? cp.score : 0.01,
-                          }}
-                          title={`${cp.label} ${formatScorePct(cp.score)}`}
-                        />
-                      ))}
-                    </div>
-
-                    <div className="space-y-4">
-                      {data.colorPreferences.map((cp) => {
-                        const widthPct = Math.min(100, Math.max(0, cp.score * 100));
-                        return (
-                          <div key={cp.value} className="space-y-1.5">
-                            <div className="flex items-center justify-between text-xs">
-                              <div className="flex items-center gap-2">
-                                <span
-                                  className="w-3.5 h-3.5 rounded-full border border-black/15 shrink-0"
-                                  style={{ backgroundColor: cp.swatchHex || '#7A766F' }}
-                                />
-                                <span className="font-medium text-[#141413]">{cp.label}</span>
-                              </div>
-                              <span className="font-mono-tabular font-semibold text-[#141413]">
-                                {formatScorePct(cp.score)}
-                              </span>
-                            </div>
-                            <div className="h-2 w-full bg-[#F4F0E8] overflow-hidden">
-                              <div
-                                className="h-full"
-                                style={{
-                                  width: `${widthPct}%`,
-                                  backgroundColor: cp.swatchHex || '#141413',
-                                }}
-                              />
-                            </div>
-                          </div>
-                        );
-                      })}
-                    </div>
-                  </>
-                ) : (
-                  <p className="text-xs text-[#6B6861]">집계된 색감 취향 데이터가 없습니다.</p>
-                )}
-              </div>
-
-              <p className="text-[11px] text-[#6B6861] pt-5 mt-6 border-t border-[#E4DFD5]">
-                선호 작품의 색상 계열 점유율을 합산한 실제 비율입니다.
-              </p>
-            </div>
-
-            {/* 2. Emotion Preference */}
-            <div className="border border-[#E4DFD5] bg-[#FFFFFF] p-6 flex flex-col justify-between">
-              <div>
-                <p className="text-[11px] tracking-widest text-[#6B6861] mb-1">
-                  EMOTION PREFERENCE
-                </p>
-                <h2 className="font-editorial text-2xl font-semibold text-[#141413] mb-2">
-                  감정 취향
-                </h2>
-                <p className="text-xs text-[#6B6861] mb-5 leading-relaxed">
-                  좋아한 작품들에 대해 다른 감상자들이 주로 느꼈던 정서 비율의 평균입니다.
-                </p>
-
-                {data.emotionPreferences.length > 0 ? (
-                  <div className="space-y-3">
-                    {data.emotionPreferences.map((ep) => {
-                      const widthPct = Math.min(100, Math.max(0, ep.score * 100));
-                      return (
-                        <div key={ep.value} className="space-y-1">
-                          <div className="flex items-center justify-between text-xs">
-                            <span className="font-medium text-[#141413]">
-                              {ep.label}
-                              {ep.subLabel && ep.subLabel !== ep.label ? (
-                                <span className="text-[#8A847B] font-normal ml-1.5">
-                                  {ep.subLabel}
-                                </span>
-                              ) : null}
-                            </span>
-                            <span className="font-mono-tabular text-[#141413]">
-                              {formatScorePct(ep.score)}
-                            </span>
-                          </div>
-                          <div className="h-2 w-full bg-[#F4F0E8] overflow-hidden">
-                            <div
-                              className="h-full bg-[#141413]"
-                              style={{ width: `${widthPct}%` }}
-                            />
-                          </div>
-                        </div>
-                      );
-                    })}
-                  </div>
-                ) : (
-                  <p className="text-xs text-[#6B6861]">집계된 감정 취향 데이터가 없습니다.</p>
-                )}
-              </div>
-
-              <p className="text-[11px] text-[#5C5852] leading-relaxed pt-5 mt-6 border-t border-[#E4DFD5]">
-                감정 취향은 이용자가 좋아하는 작품에 대한 ArtEmis 감상자 응답을 바탕으로 추정한
-                값이며, 이용자의 성격이나 실제 심리 상태로 단정하지 않습니다.
-              </p>
-            </div>
-
-            {/* 3. Art Style Preference */}
-            <div className="border border-[#E4DFD5] bg-[#FFFFFF] p-6 flex flex-col justify-between">
-              <div>
-                <p className="text-[11px] tracking-widest text-[#6B6861] mb-1">STYLE PREFERENCE</p>
-                <h2 className="font-editorial text-2xl font-semibold text-[#141413] mb-2">
-                  미술 사조 취향
-                </h2>
-                <p className="text-xs text-[#6B6861] mb-5 leading-relaxed">
-                  좋아하는 작품들이 속한 미술 사조와 화풍의 분포 비율입니다.
-                </p>
-
-                {data.stylePreferences.length > 0 ? (
-                  <div className="space-y-3.5">
-                    {data.stylePreferences.map((sp) => {
-                      const widthPct = Math.min(100, Math.max(0, sp.score * 100));
-                      return (
-                        <div key={sp.value} className="space-y-1.5">
-                          <div className="flex items-center justify-between text-xs gap-2">
-                            <span className="font-medium text-[#141413] truncate">{sp.label}</span>
-                            <span className="font-mono-tabular text-[#141413] shrink-0">
-                              {formatScorePct(sp.score)}
-                            </span>
-                          </div>
-                          <div className="h-2.5 w-full bg-[#F4F0E8] overflow-hidden">
-                            <div
-                              className="h-full bg-[#1E3A5F]"
-                              style={{ width: `${widthPct}%` }}
-                            />
-                          </div>
-                        </div>
-                      );
-                    })}
-                  </div>
-                ) : (
-                  <p className="text-xs text-[#6B6861]">집계된 미술 사조 취향 데이터가 없습니다.</p>
-                )}
-              </div>
-
-              <p className="text-[11px] text-[#6B6861] pt-5 mt-6 border-t border-[#E4DFD5]">
-                선호 작품이 속한 미술 사조 비중입니다.
-              </p>
-            </div>
-          </div>
-
-          {/* Liked Artworks List */}
-          <div className="pt-10 border-t border-[#E4DFD5]">
+          {/* Liked Artworks List (Top) */}
+          <div className="mb-14">
             <div className="mb-7 flex flex-col sm:flex-row sm:items-baseline justify-between gap-2">
               <div>
                 <p className="text-xs tracking-widest text-[#6B6861] mb-1">LIKED WORKS</p>
@@ -364,6 +195,177 @@ export const MyTasteView: React.FC<MyTasteViewProps> = ({
                   onOpenSaveModal={onOpenSaveModal}
                 />
               ))}
+            </div>
+          </div>
+
+          {/* 3 Preference Visualizations: Color, Emotion, Art Style */}
+          <div className="pt-10 border-t border-[#E4DFD5]">
+            <div className="grid grid-cols-1 lg:grid-cols-3 gap-8">
+              {/* 1. Color Preference */}
+              <div className="border border-[#E4DFD5] bg-[#FFFFFF] p-6 flex flex-col justify-between">
+                <div>
+                  <p className="text-[11px] tracking-widest text-[#6B6861] mb-1">COLOR PREFERENCE</p>
+                  <h2 className="font-editorial text-2xl font-semibold text-[#141413] mb-2">
+                    색감 취향
+                  </h2>
+                  <p className="text-xs text-[#6B6861] mb-5 leading-relaxed">
+                    좋아하는 작품들에서 추출된 주요 색상 계열이 차지하는 비율입니다.
+                  </p>
+
+                  {data.colorPreferences.length > 0 ? (
+                    <>
+                      <div
+                        className="flex h-6 w-full overflow-hidden border border-[#E4DFD5] mb-6"
+                        aria-label="선호 색감 팔레트 비율"
+                      >
+                        {data.colorPreferences.map((cp) => (
+                          <div
+                            key={cp.value}
+                            style={{
+                              backgroundColor: cp.swatchHex || '#7A766F',
+                              flexGrow: cp.score > 0 ? cp.score : 0.01,
+                            }}
+                            title={`${cp.label} ${formatScorePct(cp.score)}`}
+                          />
+                        ))}
+                      </div>
+
+                      <div className="space-y-4">
+                        {data.colorPreferences.map((cp) => {
+                          const widthPct = Math.min(100, Math.max(0, cp.score * 100));
+                          return (
+                            <div key={cp.value} className="space-y-1.5">
+                              <div className="flex items-center justify-between text-xs">
+                                <div className="flex items-center gap-2">
+                                  <span
+                                    className="w-3.5 h-3.5 rounded-full border border-black/15 shrink-0"
+                                    style={{ backgroundColor: cp.swatchHex || '#7A766F' }}
+                                  />
+                                  <span className="font-medium text-[#141413]">{cp.label}</span>
+                                </div>
+                                <span className="font-mono-tabular font-semibold text-[#141413]">
+                                  {formatScorePct(cp.score)}
+                                </span>
+                              </div>
+                              <div className="h-2 w-full bg-[#F4F0E8] overflow-hidden">
+                                <div
+                                  className="h-full"
+                                  style={{
+                                    width: `${widthPct}%`,
+                                    backgroundColor: cp.swatchHex || '#141413',
+                                  }}
+                                />
+                              </div>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    </>
+                  ) : (
+                    <p className="text-xs text-[#6B6861]">집계된 색감 취향 데이터가 없습니다.</p>
+                  )}
+                </div>
+
+                <p className="text-[11px] text-[#6B6861] pt-5 mt-6 border-t border-[#E4DFD5]">
+                  선호 작품의 색상 계열 점유율을 합산한 실제 비율입니다.
+                </p>
+              </div>
+
+              {/* 2. Emotion Preference */}
+              <div className="border border-[#E4DFD5] bg-[#FFFFFF] p-6 flex flex-col justify-between">
+                <div>
+                  <p className="text-[11px] tracking-widest text-[#6B6861] mb-1">
+                    EMOTION PREFERENCE
+                  </p>
+                  <h2 className="font-editorial text-2xl font-semibold text-[#141413] mb-2">
+                    감정 취향
+                  </h2>
+                  <p className="text-xs text-[#6B6861] mb-5 leading-relaxed">
+                    좋아한 작품들에 대해 다른 감상자들이 주로 느꼈던 정서 비율의 평균입니다.
+                  </p>
+
+                  {data.emotionPreferences.length > 0 ? (
+                    <div className="space-y-3">
+                      {data.emotionPreferences.map((ep) => {
+                        const widthPct = Math.min(100, Math.max(0, ep.score * 100));
+                        return (
+                          <div key={ep.value} className="space-y-1">
+                            <div className="flex items-center justify-between text-xs">
+                              <span className="font-medium text-[#141413]">
+                                {ep.label}
+                                {ep.subLabel && ep.subLabel !== ep.label ? (
+                                  <span className="text-[#8A847B] font-normal ml-1.5">
+                                    {ep.subLabel}
+                                  </span>
+                                ) : null}
+                              </span>
+                              <span className="font-mono-tabular text-[#141413]">
+                                {formatScorePct(ep.score)}
+                              </span>
+                            </div>
+                            <div className="h-2 w-full bg-[#F4F0E8] overflow-hidden">
+                              <div
+                                className="h-full bg-[#141413]"
+                                style={{ width: `${widthPct}%` }}
+                              />
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  ) : (
+                    <p className="text-xs text-[#6B6861]">집계된 감정 취향 데이터가 없습니다.</p>
+                  )}
+                </div>
+
+                <p className="text-[11px] text-[#5C5852] leading-relaxed pt-5 mt-6 border-t border-[#E4DFD5]">
+                  감정 취향은 이용자가 좋아하는 작품에 대한 ArtEmis 감상자 응답을 바탕으로 추정한
+                  값이며, 이용자의 성격이나 실제 심리 상태로 단정하지 않습니다.
+                </p>
+              </div>
+
+              {/* 3. Art Style Preference */}
+              <div className="border border-[#E4DFD5] bg-[#FFFFFF] p-6 flex flex-col justify-between">
+                <div>
+                  <p className="text-[11px] tracking-widest text-[#6B6861] mb-1">STYLE PREFERENCE</p>
+                  <h2 className="font-editorial text-2xl font-semibold text-[#141413] mb-2">
+                    미술 사조 취향
+                  </h2>
+                  <p className="text-xs text-[#6B6861] mb-5 leading-relaxed">
+                    좋아하는 작품들이 속한 미술 사조와 화풍의 분포 비율입니다.
+                  </p>
+
+                  {data.stylePreferences.length > 0 ? (
+                    <div className="space-y-3.5">
+                      {data.stylePreferences.map((sp) => {
+                        const widthPct = Math.min(100, Math.max(0, sp.score * 100));
+                        return (
+                          <div key={sp.value} className="space-y-1.5">
+                            <div className="flex items-center justify-between text-xs gap-2">
+                              <span className="font-medium text-[#141413] truncate">{sp.label}</span>
+                              <span className="font-mono-tabular text-[#141413] shrink-0">
+                                {formatScorePct(sp.score)}
+                              </span>
+                            </div>
+                            <div className="h-2.5 w-full bg-[#F4F0E8] overflow-hidden">
+                              <div
+                                className="h-full bg-[#1E3A5F]"
+                                style={{ width: `${widthPct}%` }}
+                              />
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  ) : (
+                    <p className="text-xs text-[#6B6861]">집계된 미술 사조 취향 데이터가 없습니다.</p>
+                  )}
+                </div>
+
+                <p className="text-[11px] text-[#6B6861] pt-5 mt-6 border-t border-[#E4DFD5]">
+                  선호 작품이 속한 미술 사조 비중입니다.
+                </p>
+              </div>
             </div>
           </div>
         </>

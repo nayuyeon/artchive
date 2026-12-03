@@ -7,6 +7,7 @@ export type NavTab =
   | 'explore'
   | 'tastetest'
   | 'foryou'
+  | 'collections'
   | 'mytaste'
   | 'myarchive'
   | 'connection';
@@ -21,6 +22,7 @@ interface HeaderProps {
 const NAV_ITEMS: { id: NavTab; label: string }[] = [
   { id: 'explore', label: '작품 탐색' },
   { id: 'foryou', label: '맞춤 추천' },
+  { id: 'collections', label: '컬렉션 탐색' },
   { id: 'mytaste', label: '나의 취향' },
   { id: 'myarchive', label: '나의 아카이브' },
 ];

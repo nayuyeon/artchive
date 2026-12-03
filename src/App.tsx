@@ -8,20 +8,44 @@ import { ArtworkDetailView } from './components/ArtworkDetailView';
 import { MyTasteView } from './components/MyTasteView';
 import { ForYouView } from './components/ForYouView';
 import { MyArchiveView } from './components/MyArchiveView';
+import { CollectionsExploreView } from './components/CollectionsExploreView';
+import { PublicCollectionDetailView } from './components/PublicCollectionDetailView';
 import { TasteTestView } from './components/TasteTestView';
 import { SaveToCollectionModal } from './components/SaveToCollectionModal';
 import { AccountSessionModal } from './components/AccountSessionModal';
 
+function parseCollectionIdFromLocation(): string | null {
+  try {
+    const params = new URLSearchParams(window.location.search);
+    const qVal = params.get('collection')?.trim();
+    if (qVal) return qVal.slice(0, 64);
+    const match = window.location.pathname.match(/^\/collections\/([^/]+)$/);
+    if (match && match[1]) {
+      return decodeURIComponent(match[1]).slice(0, 64);
+    }
+  } catch {
+    // Ignore malformed URLs
+  }
+  return null;
+}
+
 export default function App() {
-  const [activeTab, setActiveTab] = useState<NavTab>('explore');
+  const initialPublicCollectionId = useMemo(() => parseCollectionIdFromLocation(), []);
+  const [activeTab, setActiveTab] = useState<NavTab>(
+    initialPublicCollectionId ? 'collections' : 'explore'
+  );
   const [selectedArtworkId, setSelectedArtworkId] = useState<string | null>(null);
+  const [selectedPublicCollectionId, setSelectedPublicCollectionId] = useState<string | null>(
+    initialPublicCollectionId
+  );
   const [meState, setMeState] = useState<MeStateResponse | null>(null);
   const [health, setHealth] = useState<HealthResponse | null>(null);
   const [healthLoading, setHealthLoading] = useState(true);
-  const [entryInitialized, setEntryInitialized] = useState(false);
+  const [entryInitialized, setEntryInitialized] = useState(Boolean(initialPublicCollectionId));
 
   const [tasteVersion, setTasteVersion] = useState(0);
   const [archiveVersion, setArchiveVersion] = useState(0);
+  const [communityVersion, setCommunityVersion] = useState(0);
 
   const [saveModalArtwork, setSaveModalArtwork] = useState<ArtworkSummary | null>(null);
   const [accountModalOpen, setAccountModalOpen] = useState(false);
@@ -81,6 +105,19 @@ export default function App() {
     checkServerHealth();
   }, [checkServerHealth]);
 
+  useEffect(() => {
+    const onPopState = () => {
+      const colId = parseCollectionIdFromLocation();
+      setSelectedPublicCollectionId(colId);
+      if (colId) {
+        setSelectedArtworkId(null);
+        setActiveTab('collections');
+      }
+    };
+    window.addEventListener('popstate', onPopState);
+    return () => window.removeEventListener('popstate', onPopState);
+  }, []);
+
   const likedIds = useMemo(
     () => new Set(meState?.likedArtworkIds ?? []),
     [meState?.likedArtworkIds]
@@ -104,11 +141,41 @@ export default function App() {
     }
   };
 
+  const syncCollectionUrl = (collectionId: string | null) => {
+    try {
+      const targetUrl = collectionId
+        ? `/?collection=${encodeURIComponent(collectionId)}`
+        : '/';
+      if (window.location.pathname + window.location.search !== targetUrl) {
+        window.history.pushState({ collectionId }, '', targetUrl);
+      }
+    } catch {
+      // Ignore history push failures in restricted iframe contexts
+    }
+  };
+
+  const handleOpenPublicCollection = (collectionId: string) => {
+    markEntrySeen();
+    setSelectedArtworkId(null);
+    setActiveTab('collections');
+    setSelectedPublicCollectionId(collectionId);
+    syncCollectionUrl(collectionId);
+    window.scrollTo({ top: 0, behavior: 'auto' });
+  };
+
+  const handleClosePublicCollection = () => {
+    setSelectedPublicCollectionId(null);
+    syncCollectionUrl(null);
+    window.scrollTo({ top: 0, behavior: 'auto' });
+  };
+
   const handleSelectTab = (tab: NavTab) => {
     if (tab !== 'welcome') {
       markEntrySeen();
     }
     setSelectedArtworkId(null);
+    setSelectedPublicCollectionId(null);
+    syncCollectionUrl(null);
     setActiveTab(tab);
     window.scrollTo({ top: 0, behavior: 'auto' });
   };
@@ -206,22 +273,26 @@ export default function App() {
     markEntrySeen();
     await refreshMeState();
     setTasteVersion((v) => v + 1);
+    setCommunityVersion((v) => v + 1);
   };
 
   const handleAuthUpdated = (nextState: MeStateResponse) => {
     setMeState(nextState);
     setTasteVersion((v) => v + 1);
     setArchiveVersion((v) => v + 1);
+    setCommunityVersion((v) => v + 1);
   };
 
   const handleArchiveChanged = async () => {
     await refreshMeState();
     setArchiveVersion((v) => v + 1);
+    setCommunityVersion((v) => v + 1);
   };
 
   const isConnected = health?.connected === true;
   const tasteRefreshKey = `${meState?.mode ?? 'guest'}-${meState?.user.userId ?? 'anon'}-${tasteVersion}`;
   const archiveRefreshKey = `${meState?.mode ?? 'guest'}-${meState?.user.userId ?? 'anon'}-${archiveVersion}`;
+  const communityRefreshKey = `${meState?.mode ?? 'guest'}-${meState?.user.userId ?? 'anon'}-${tasteVersion}-${communityVersion}`;
 
   return (
     <div className="min-h-screen flex flex-col bg-[#FBF9F5] text-[#141413]">
@@ -306,6 +377,25 @@ export default function App() {
             onGoToForYou={() => handleSelectTab('foryou')}
             onTestCompleted={handleTestCompleted}
           />
+        ) : selectedPublicCollectionId ? (
+          <PublicCollectionDetailView
+            collectionId={selectedPublicCollectionId}
+            isAuthenticated={meState?.mode === 'user'}
+            likedIds={likedIds}
+            savedArtworkIds={savedArtworkIds}
+            onToggleLike={handleToggleLike}
+            onOpenSaveModal={(aw) => setSaveModalArtwork(aw)}
+            onSelectArtwork={(id) => setSelectedArtworkId(id)}
+            onBack={handleClosePublicCollection}
+            onOpenAccountModal={() => setAccountModalOpen(true)}
+            onCollectionLikeChanged={() => setCommunityVersion((v) => v + 1)}
+          />
+        ) : activeTab === 'collections' ? (
+          <CollectionsExploreView
+            refreshKey={communityRefreshKey}
+            onSelectCollection={handleOpenPublicCollection}
+            onOpenAccountModal={() => setAccountModalOpen(true)}
+          />
         ) : activeTab === 'mytaste' ? (
           <MyTasteView
             refreshKey={tasteRefreshKey}
@@ -339,6 +429,7 @@ export default function App() {
             onOpenSaveModal={(aw) => setSaveModalArtwork(aw)}
             onOpenAccountModal={() => setAccountModalOpen(true)}
             onSelectArtwork={(id) => setSelectedArtworkId(id)}
+            onOpenPublicCollection={handleOpenPublicCollection}
             onArchiveChanged={handleArchiveChanged}
             onGoToExplore={() => handleSelectTab('explore')}
           />

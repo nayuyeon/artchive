@@ -174,6 +174,8 @@ export interface UserCollection {
   id: string;
   name: string;
   description: string | null;
+  isPublic: boolean;
+  likeCount: number;
   artworkCount: number;
   coverImages: string[];
   artworks: ArtworkSummary[];
@@ -183,6 +185,8 @@ export interface CollectionBrief {
   id: string;
   name: string;
   description: string | null;
+  isPublic: boolean;
+  likeCount: number;
   artworkCount: number;
   artworkIds: string[];
   coverImages: string[];
@@ -195,6 +199,45 @@ export interface UserArchiveResponse {
   totalCollections: number;
   totalSavedArtworks: number;
   collections: UserCollection[];
+}
+
+export type PublicCollectionSort = 'similar' | 'popular' | 'latest';
+
+export interface TasteSimilarityBreakdown {
+  total: number;
+  color: number;
+  emotion: number;
+  style: number;
+}
+
+export interface PublicCollectionSummary {
+  id: string;
+  name: string;
+  description: string | null;
+  ownerUserId: number;
+  ownerNickname: string;
+  isOwner: boolean;
+  artworkCount: number;
+  likeCount: number;
+  isLikedByMe: boolean;
+  coverImages: string[];
+  tasteSimilarity: TasteSimilarityBreakdown | null;
+  tasteSimilarityStatus: 'computed' | 'insufficient_data' | 'unauthenticated' | 'self';
+  createdAt: string | null;
+}
+
+export interface PublicCollectionsResponse {
+  sort: PublicCollectionSort;
+  canSortBySimilarity: boolean;
+  callerHasTasteData: boolean;
+  isAuthenticated: boolean;
+  total: number;
+  items: PublicCollectionSummary[];
+}
+
+export interface PublicCollectionDetail extends PublicCollectionSummary {
+  isPublic: boolean;
+  artworks: ArtworkSummary[];
 }
 
 export interface MeStateResponse {

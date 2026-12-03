@@ -22,13 +22,17 @@ import {
   getGuestArchive,
   getGuestUserRecommendations,
   getGuestUserTaste,
+  getPublicCollectionDetail,
+  getPublicCollections,
   getTasteTestSteps,
   migrateGuestDataToDbUser,
   queryArtworks,
   registerDbUser,
   removeArtworkFromDbCollection,
+  setDbCollectionVisibility,
   setDbUserLike,
   submitTasteTestForDbUser,
+  toggleDbCollectionLike,
   updateDbCollection,
   validateExistingArtworkIds,
 } from './server/db.ts';
@@ -162,6 +166,8 @@ async function buildMeState(session: VerifiedSession): Promise<MeStateResponse> 
       id: c.id,
       name: c.name,
       description: c.description,
+      isPublic: c.isPublic,
+      likeCount: c.likeCount,
       artworkCount: c.artworkCount,
       artworkIds: c.artworks.map((a) => a.id),
       coverImages: c.coverImages,
@@ -184,6 +190,8 @@ async function buildMeState(session: VerifiedSession): Promise<MeStateResponse> 
     id: c.id,
     name: c.name,
     description: c.description,
+    isPublic: c.isPublic,
+    likeCount: c.likeCount,
     artworkCount: c.artworkCount,
     artworkIds: c.artworks.map((a) => a.id),
     coverImages: c.coverImages,
@@ -641,8 +649,15 @@ async function startServer() {
 
       if (session.mode === 'user') {
         const dbRes = await setDbUserLike(session.userId, artworkId, true);
+        if (!dbRes.savedToDb) {
+          res.status(403).json({
+            error: '데이터베이스 쓰기 권한이 없어 좋아요를 저장하지 못했습니다.',
+            savedToDb: false,
+          });
+          return;
+        }
         const state = await buildMeState(session);
-        res.json({ ok: true, liked: true, savedToDb: dbRes.savedToDb, state });
+        res.json({ ok: true, liked: true, savedToDb: true, state });
         return;
       }
 
@@ -678,8 +693,15 @@ async function startServer() {
 
       if (session.mode === 'user') {
         const dbRes = await setDbUserLike(session.userId, artworkId, false);
+        if (!dbRes.savedToDb) {
+          res.status(403).json({
+            error: '데이터베이스 쓰기 권한이 없어 좋아요를 취소하지 못했습니다.',
+            savedToDb: false,
+          });
+          return;
+        }
         const state = await buildMeState(session);
-        res.json({ ok: true, liked: false, savedToDb: dbRes.savedToDb, state });
+        res.json({ ok: true, liked: false, savedToDb: true, state });
         return;
       }
 
@@ -717,12 +739,26 @@ async function startServer() {
 
       if (session.mode === 'user') {
         const created = await createDbCollection(session.userId, name, description);
+        if (!created.savedToDb || !created.collectionId) {
+          res.status(403).json({
+            error: '데이터베이스 쓰기 권한이 없어 컬렉션을 생성하지 못했습니다.',
+            savedToDb: false,
+          });
+          return;
+        }
         const state = await buildMeState(session);
         res.status(201).json({
           ok: true,
-          savedToDb: created.savedToDb,
+          savedToDb: true,
           collectionId: created.collectionId,
           state,
+        });
+        return;
+      }
+
+      if (req.body?.isPublic === true) {
+        res.status(403).json({
+          error: '비회원 세션의 임시 컬렉션은 공개로 설정할 수 없습니다. 개인 DB 계정으로 로그인해 주세요.',
         });
         return;
       }
@@ -754,6 +790,8 @@ async function startServer() {
     const name = typeof req.body?.name === 'string' ? req.body.name.trim() : '';
     const descRaw = typeof req.body?.description === 'string' ? req.body.description.trim() : '';
     const description = descRaw ? descRaw.slice(0, 300) : null;
+    const isPublicParam =
+      typeof req.body?.isPublic === 'boolean' ? req.body.isPublic : undefined;
     if (!collectionId || collectionId.length > 64) {
       res.status(400).json({ error: '유효하지 않은 컬렉션 ID입니다.' });
       return;
@@ -771,13 +809,33 @@ async function startServer() {
       }
 
       if (session.mode === 'user') {
-        const updated = await updateDbCollection(session.userId, collectionId, name, description);
+        const updated = await updateDbCollection(
+          session.userId,
+          collectionId,
+          name,
+          description,
+          isPublicParam
+        );
+        if (!updated.savedToDb) {
+          res.status(403).json({
+            error: '데이터베이스 쓰기 권한이 없어 컬렉션을 수정하지 못했습니다.',
+            savedToDb: false,
+          });
+          return;
+        }
         if (!updated.found) {
           res.status(404).json({ error: '수정할 컬렉션을 찾을 수 없습니다.' });
           return;
         }
         const state = await buildMeState(session);
-        res.json({ ok: true, savedToDb: updated.savedToDb, state });
+        res.json({ ok: true, savedToDb: true, state });
+        return;
+      }
+
+      if (isPublicParam === true) {
+        res.status(403).json({
+          error: '비회원 세션의 임시 컬렉션은 공개로 설정할 수 없습니다. 개인 DB 계정으로 로그인해 주세요.',
+        });
         return;
       }
 
@@ -795,6 +853,56 @@ async function startServer() {
     } catch (err) {
       console.error('[PATCH /api/me/collections/:collectionId] error:', err);
       res.status(500).json({ error: '컬렉션 수정에 실패했습니다.' });
+    }
+  });
+
+  app.patch('/api/me/collections/:collectionId/visibility', async (req, res) => {
+    if (!verifySameOriginAndCsrf(req)) {
+      res.status(403).json({ error: '요청 출처가 확인되지 않았습니다.' });
+      return;
+    }
+    const env = getEnvStatus();
+    if (!env.configured) {
+      res.status(503).json({ error: 'TiDB Cloud 연결 정보가 설정되지 않았습니다.' });
+      return;
+    }
+    const collectionId = req.params.collectionId?.trim();
+    if (!collectionId || collectionId.length > 64) {
+      res.status(400).json({ error: '유효하지 않은 컬렉션 ID입니다.' });
+      return;
+    }
+    if (typeof req.body?.isPublic !== 'boolean') {
+      res.status(400).json({ error: '공개 여부(isPublic) 값이 올바르지 않습니다.' });
+      return;
+    }
+
+    try {
+      const session = await resolveCallerSession(req, res, false);
+      if (!session || session.mode !== 'user') {
+        res.status(403).json({
+          error: '비회원 세션의 임시 컬렉션은 공개할 수 없습니다. 개인 DB 계정으로 로그인한 소유자만 공개 설정을 변경할 수 있습니다.',
+        });
+        return;
+      }
+
+      const nextPublic = req.body.isPublic;
+      const updated = await setDbCollectionVisibility(session.userId, collectionId, nextPublic);
+      if (!updated.savedToDb) {
+        res.status(403).json({
+          error: '데이터베이스 쓰기 권한이 없어 공개 설정을 저장하지 못했습니다.',
+          savedToDb: false,
+        });
+        return;
+      }
+      if (!updated.found) {
+        res.status(404).json({ error: '공개 설정을 변경할 컬렉션을 찾을 수 없거나 권한이 없습니다.' });
+        return;
+      }
+      const state = await buildMeState(session);
+      res.json({ ok: true, savedToDb: true, isPublic: nextPublic, state });
+    } catch (err) {
+      console.error('[PATCH /api/me/collections/:collectionId/visibility] error:', err);
+      res.status(500).json({ error: '컬렉션 공개 설정 변경에 실패했습니다.' });
     }
   });
 
@@ -818,12 +926,19 @@ async function startServer() {
 
       if (session.mode === 'user') {
         const deleted = await deleteDbCollection(session.userId, collectionId);
+        if (!deleted.savedToDb) {
+          res.status(403).json({
+            error: '데이터베이스 쓰기 권한이 없어 컬렉션을 삭제하지 못했습니다.',
+            savedToDb: false,
+          });
+          return;
+        }
         if (!deleted.found) {
           res.status(404).json({ error: '삭제할 컬렉션을 찾을 수 없습니다.' });
           return;
         }
         const state = await buildMeState(session);
-        res.json({ ok: true, savedToDb: deleted.savedToDb, state });
+        res.json({ ok: true, savedToDb: true, state });
         return;
       }
 
@@ -869,12 +984,19 @@ async function startServer() {
 
       if (session.mode === 'user') {
         const added = await addArtworkToDbCollection(session.userId, collectionId, artworkId);
+        if (!added.savedToDb) {
+          res.status(403).json({
+            error: '데이터베이스 쓰기 권한이 없어 작품을 컬렉션에 저장하지 못했습니다.',
+            savedToDb: false,
+          });
+          return;
+        }
         if (!added.found) {
           res.status(404).json({ error: '해당 컬렉션을 찾을 수 없습니다.' });
           return;
         }
         const state = await buildMeState(session);
-        res.json({ ok: true, savedToDb: added.savedToDb, state });
+        res.json({ ok: true, savedToDb: true, state });
         return;
       }
 
@@ -921,12 +1043,19 @@ async function startServer() {
           collectionId,
           artworkId
         );
+        if (!removed.savedToDb) {
+          res.status(403).json({
+            error: '데이터베이스 쓰기 권한이 없어 컬렉션에서 작품을 제거하지 못했습니다.',
+            savedToDb: false,
+          });
+          return;
+        }
         if (!removed.found) {
           res.status(404).json({ error: '해당 컬렉션을 찾을 수 없습니다.' });
           return;
         }
         const state = await buildMeState(session);
-        res.json({ ok: true, savedToDb: removed.savedToDb, state });
+        res.json({ ok: true, savedToDb: true, state });
         return;
       }
 
@@ -945,6 +1074,119 @@ async function startServer() {
       res.status(500).json({ error: '컬렉션에서 작품을 삭제하지 못했습니다.' });
     }
   });
+
+  // Public Community Collections & Collection Likes
+  app.get('/api/collections/public', async (req, res) => {
+    const env = getEnvStatus();
+    if (!env.configured) {
+      res.status(503).json({ error: 'TiDB Cloud 연결 정보가 설정되지 않았습니다.' });
+      return;
+    }
+    try {
+      const session = await resolveCallerSession(req, res, false);
+      const callerUserId = session?.mode === 'user' ? session.userId : null;
+      const sort = typeof req.query.sort === 'string' ? req.query.sort.trim() : undefined;
+      const result = await getPublicCollections({ callerUserId, sort });
+      res.json(result);
+    } catch (err) {
+      console.error('[GET /api/collections/public] error:', err);
+      res.status(500).json({ error: '공개 컬렉션 목록을 불러오는 중 오류가 발생했습니다.' });
+    }
+  });
+
+  app.get('/api/collections/:collectionId', async (req, res) => {
+    const env = getEnvStatus();
+    if (!env.configured) {
+      res.status(503).json({ error: 'TiDB Cloud 연결 정보가 설정되지 않았습니다.' });
+      return;
+    }
+    const collectionId = req.params.collectionId?.trim();
+    if (!collectionId || collectionId.length > 64) {
+      res.status(400).json({ error: '유효하지 않은 컬렉션 ID입니다.' });
+      return;
+    }
+    try {
+      const session = await resolveCallerSession(req, res, false);
+      const callerUserId = session?.mode === 'user' ? session.userId : null;
+      const detailRes = await getPublicCollectionDetail(collectionId, callerUserId);
+      if (detailRes.status === 'not_found') {
+        res.status(404).json({ error: '요청한 컬렉션을 찾을 수 없습니다.' });
+        return;
+      }
+      if (detailRes.status === 'forbidden') {
+        res.status(403).json({ error: '비공개 컬렉션은 소유자만 열람할 수 있습니다.' });
+        return;
+      }
+      res.json(detailRes.collection);
+    } catch (err) {
+      console.error('[GET /api/collections/:collectionId] error:', err);
+      res.status(500).json({ error: '컬렉션 상세 정보를 불러오는 중 오류가 발생했습니다.' });
+    }
+  });
+
+  const handleCollectionLikeToggle = async (req: Request, res: Response, liked: boolean) => {
+    if (!verifySameOriginAndCsrf(req)) {
+      res.status(403).json({ error: '요청 출처가 확인되지 않았습니다.' });
+      return;
+    }
+    const env = getEnvStatus();
+    if (!env.configured) {
+      res.status(503).json({ error: 'TiDB Cloud 연결 정보가 설정되지 않았습니다.' });
+      return;
+    }
+    const collectionId = req.params.collectionId?.trim();
+    if (!collectionId || collectionId.length > 64) {
+      res.status(400).json({ error: '유효하지 않은 컬렉션 ID입니다.' });
+      return;
+    }
+    try {
+      const session = await resolveCallerSession(req, res, false);
+      if (!session || session.mode !== 'user') {
+        res.status(401).json({
+          error: '컬렉션 좋아요는 개인 DB 계정으로 로그인한 이용자만 사용할 수 있습니다.',
+        });
+        return;
+      }
+
+      const result = await toggleDbCollectionLike(session.userId, collectionId, liked);
+      if (result.status === 'not_found') {
+        res.status(404).json({ error: '존재하지 않는 컬렉션입니다.' });
+        return;
+      }
+      if (result.status === 'forbidden_private') {
+        res.status(403).json({ error: '비공개 컬렉션에는 좋아요를 누를 수 없습니다.' });
+        return;
+      }
+      if (result.status === 'self_like_not_allowed') {
+        res.status(400).json({ error: '내가 만든 컬렉션에는 좋아요를 누를 수 없습니다.' });
+        return;
+      }
+      if (result.status === 'write_denied') {
+        res.status(403).json({
+          error: '데이터베이스 쓰기 권한이 없어 컬렉션 좋아요를 저장하지 못했습니다.',
+          savedToDb: false,
+        });
+        return;
+      }
+      res.json({
+        ok: true,
+        savedToDb: true,
+        collectionId,
+        isLikedByMe: result.isLikedByMe ?? liked,
+        likeCount: result.likeCount ?? 0,
+      });
+    } catch (err) {
+      console.error(`[${liked ? 'PUT' : 'DELETE'} /api/collections/:collectionId/like] error:`, err);
+      res.status(500).json({ error: '컬렉션 좋아요 처리 중 오류가 발생했습니다.' });
+    }
+  };
+
+  app.put('/api/collections/:collectionId/like', (req, res) =>
+    handleCollectionLikeToggle(req, res, true)
+  );
+  app.delete('/api/collections/:collectionId/like', (req, res) =>
+    handleCollectionLikeToggle(req, res, false)
+  );
 
   // Onboarding Taste Test (Bound to caller session & presented artwork IDs)
   app.get('/api/taste-test/questions', async (req, res) => {

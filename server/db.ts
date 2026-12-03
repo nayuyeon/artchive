@@ -16,8 +16,13 @@ import type {
   FiltersResponse,
   HealthResponse,
   PreferenceItem,
+  PublicCollectionDetail,
+  PublicCollectionSort,
+  PublicCollectionsResponse,
+  PublicCollectionSummary,
   RecommendedArtwork,
   SimilarityMode,
+  TasteSimilarityBreakdown,
   TasteTestArtwork,
   TasteTestResultResponse,
   TasteTestStep,
@@ -328,6 +333,7 @@ function resolveSchemaCols(registry: SchemaRegistry) {
   const prefCols = registry.tables['user_preference'];
   const collCols = registry.tables['collection'];
   const collAwCols = registry.tables['collection_artwork'];
+  const collLikeCols = registry.tables['collection_like'];
 
   return {
     awId: pickCol(awCols, ['artwork_id', 'id']) || 'artwork_id',
@@ -398,10 +404,17 @@ function resolveSchemaCols(registry: SchemaRegistry) {
     collUserId: pickCol(collCols, ['user_id']) || 'user_id',
     collName: pickCol(collCols, ['collection_name', 'name', 'title']) || 'name',
     collDesc: pickCol(collCols, ['description', 'memo', 'note']),
+    collIsPublic: pickCol(collCols, ['is_public']),
+    collCreated: pickCol(collCols, ['created_at', 'updated_at']),
 
     caCollId: pickCol(collAwCols, ['collection_id']) || 'collection_id',
     caArtworkId: pickCol(collAwCols, ['artwork_id']) || 'artwork_id',
     caOrder: pickCol(collAwCols, ['added_at', 'created_at', 'sort_order', 'id']),
+
+    hasCollLikeTable: Boolean(collLikeCols),
+    clUserId: pickCol(collLikeCols, ['user_id']) || 'user_id',
+    clCollId: pickCol(collLikeCols, ['collection_id']) || 'collection_id',
+    clCreated: pickCol(collLikeCols, ['created_at']),
   };
 }
 
@@ -1890,8 +1903,23 @@ export async function getDbUserArchive(userId: number): Promise<UserArchiveRespo
       `SELECT
          c.${safeIdent(s.collId)} AS collection_id,
          c.${safeIdent(s.collName)} AS collection_name,
-         ${s.collDesc ? `c.${safeIdent(s.collDesc)} AS description` : 'NULL AS description'}
+         ${s.collDesc ? `c.${safeIdent(s.collDesc)} AS description` : 'NULL AS description'},
+         ${s.collIsPublic ? `c.${safeIdent(s.collIsPublic)} AS is_public` : '0 AS is_public'},
+         ${
+           s.hasCollLikeTable
+             ? 'COALESCE(clc.like_count, 0) AS like_count'
+             : '0 AS like_count'
+         }
        FROM collection c
+       ${
+         s.hasCollLikeTable
+           ? `LEFT JOIN (
+                SELECT ${safeIdent(s.clCollId)} AS cid, COUNT(DISTINCT ${safeIdent(s.clUserId)}) AS like_count
+                FROM collection_like
+                GROUP BY ${safeIdent(s.clCollId)}
+              ) clc ON clc.cid = c.${safeIdent(s.collId)}`
+           : ''
+       }
        WHERE c.${safeIdent(s.collUserId)} = ?
        ORDER BY c.${safeIdent(s.collId)} ASC`,
       [userId]
@@ -1937,6 +1965,8 @@ export async function getDbUserArchive(userId: number): Promise<UserArchiveRespo
       id: cid,
       name: String(cr.collection_name || '이름 없는 컬렉션'),
       description: cr.description ? String(cr.description) : null,
+      isPublic: parseOptionalBool(cr.is_public) === true,
+      likeCount: Number(cr.like_count ?? 0),
       artworkCount: works.length,
       coverImages,
       artworks: works,
@@ -2008,6 +2038,8 @@ export async function getGuestArchive(
       id: gc.id,
       name: gc.name,
       description: gc.description,
+      isPublic: false,
+      likeCount: 0,
       artworkCount: works.length,
       coverImages,
       artworks: works,
@@ -2047,6 +2079,10 @@ export async function createDbCollection(
         cols.push(safeIdent(s.collDesc));
         vals.push(description);
       }
+      if (s.collIsPublic) {
+        cols.push(safeIdent(s.collIsPublic));
+        vals.push(0);
+      }
       const [res] = await dbPool.query<ResultSetHeader>(
         `INSERT INTO collection (${cols.join(', ')}) VALUES (${cols.map(() => '?').join(', ')})`,
         vals
@@ -2060,6 +2096,10 @@ export async function createDbCollection(
     if (s.collDesc) {
       cols.push(safeIdent(s.collDesc));
       vals.push(description);
+    }
+    if (s.collIsPublic) {
+      cols.push(safeIdent(s.collIsPublic));
+      vals.push(0);
     }
     await dbPool.query(
       `INSERT INTO collection (${cols.join(', ')}) VALUES (${cols.map(() => '?').join(', ')})`,
@@ -2078,7 +2118,8 @@ export async function updateDbCollection(
   userId: number,
   collectionId: string,
   name: string,
-  description: string | null
+  description: string | null,
+  isPublic?: boolean
 ): Promise<{ savedToDb: boolean; found: boolean }> {
   if (!Number.isInteger(userId) || userId <= 3) {
     throw new Error('보호된 시연 계정은 수정할 수 없습니다.');
@@ -2094,6 +2135,10 @@ export async function updateDbCollection(
       sets.push(`${safeIdent(s.collDesc)} = ?`);
       params.push(description);
     }
+    if (typeof isPublic === 'boolean' && s.collIsPublic) {
+      sets.push(`${safeIdent(s.collIsPublic)} = ?`);
+      params.push(isPublic ? 1 : 0);
+    }
     params.push(collectionId, userId);
 
     const [res] = await dbPool.query<ResultSetHeader>(
@@ -2103,6 +2148,40 @@ export async function updateDbCollection(
          AND ${safeIdent(s.collUserId)} = ?
          AND ${safeIdent(s.collUserId)} > 3`,
       params
+    );
+    return { savedToDb: true, found: res.affectedRows > 0 };
+  } catch (err) {
+    if (isWriteDeniedError(err)) {
+      return { savedToDb: false, found: false };
+    }
+    throw err;
+  }
+}
+
+export async function setDbCollectionVisibility(
+  userId: number,
+  collectionId: string,
+  isPublic: boolean
+): Promise<{ savedToDb: boolean; found: boolean }> {
+  if (!Number.isInteger(userId) || userId <= 3) {
+    throw new Error('보호된 시연 계정은 수정할 수 없습니다.');
+  }
+  const dbPool = getPool();
+  const registry = await getSchemaRegistry(dbPool);
+  const s = resolveSchemaCols(registry);
+
+  if (!s.collIsPublic) {
+    throw new Error('컬렉션 공개 설정 컬럼(is_public)이 존재하지 않습니다.');
+  }
+
+  try {
+    const [res] = await dbPool.query<ResultSetHeader>(
+      `UPDATE collection
+       SET ${safeIdent(s.collIsPublic)} = ?
+       WHERE ${safeIdent(s.collId)} = ?
+         AND ${safeIdent(s.collUserId)} = ?
+         AND ${safeIdent(s.collUserId)} > 3`,
+      [isPublic ? 1 : 0, collectionId, userId]
     );
     return { savedToDb: true, found: res.affectedRows > 0 };
   } catch (err) {
@@ -2305,6 +2384,10 @@ export async function migrateGuestDataToDbUser(
           cols.push(safeIdent(s.collDesc));
           vals.push(gc.description);
         }
+        if (s.collIsPublic) {
+          cols.push(safeIdent(s.collIsPublic));
+          vals.push(0);
+        }
         const [ins] = await conn.query<ResultSetHeader>(
           `INSERT INTO collection (${cols.join(', ')}) VALUES (${cols.map(() => '?').join(', ')})`,
           vals
@@ -2317,6 +2400,10 @@ export async function migrateGuestDataToDbUser(
         if (s.collDesc) {
           cols.push(safeIdent(s.collDesc));
           vals.push(gc.description);
+        }
+        if (s.collIsPublic) {
+          cols.push(safeIdent(s.collIsPublic));
+          vals.push(0);
         }
         await conn.query(
           `INSERT INTO collection (${cols.join(', ')}) VALUES (${cols.map(() => '?').join(', ')})`,
@@ -2745,4 +2832,609 @@ export async function computeTasteTestForGuest(
     recommendations,
   };
 }
+
+// ============================================================================
+// Public Collections, Likes & Inter-User Taste Similarity (user_preference)
+// ============================================================================
+
+function roundTwoDecimals(value: number): number {
+  return Math.round(value * 100) / 100;
+}
+
+async function computeTasteSimilaritiesForUsers(
+  dbPool: Pool,
+  s: ReturnType<typeof resolveSchemaCols>,
+  callerUserId: number,
+  ownerUserIds: number[]
+): Promise<{
+  callerHasTasteData: boolean;
+  byOwnerId: Map<
+    number,
+    {
+      status: 'computed' | 'insufficient_data' | 'self';
+      breakdown: TasteSimilarityBreakdown | null;
+    }
+  >;
+}> {
+  const byOwnerId = new Map<
+    number,
+    {
+      status: 'computed' | 'insufficient_data' | 'self';
+      breakdown: TasteSimilarityBreakdown | null;
+    }
+  >();
+
+  const uniqueOtherOwners = Array.from(
+    new Set(ownerUserIds.filter((id) => Number.isInteger(id) && id !== callerUserId))
+  );
+
+  for (const id of ownerUserIds) {
+    if (id === callerUserId) {
+      byOwnerId.set(id, { status: 'self', breakdown: null });
+    }
+  }
+
+  const usersToCheck = [callerUserId, ...uniqueOtherOwners];
+  const checkPlaceholders = usersToCheck.map(() => '?').join(', ');
+
+  const [[scaleRows], [countRows]] = await Promise.all([
+    dbPool.query<RowDataPacket[]>(
+      `SELECT MAX(${safeIdent(s.prefScore)}) AS max_score FROM user_preference`
+    ),
+    dbPool.query<RowDataPacket[]>(
+      `SELECT ${safeIdent(s.prefUserId)} AS user_id, COUNT(*) AS cnt
+       FROM user_preference
+       WHERE ${safeIdent(s.prefUserId)} IN (${checkPlaceholders})
+       GROUP BY ${safeIdent(s.prefUserId)}`,
+      usersToCheck
+    ),
+  ]);
+
+  const maxScore = Number(scaleRows[0]?.max_score ?? 0);
+  const divisor = maxScore > 1.0001 ? 100.0 : 1.0;
+
+  const prefCountMap = new Map<number, number>();
+  for (const r of countRows) {
+    prefCountMap.set(Number(r.user_id), Number(r.cnt ?? 0));
+  }
+
+  const callerHasTasteData = (prefCountMap.get(callerUserId) ?? 0) > 0;
+  if (!callerHasTasteData) {
+    for (const id of uniqueOtherOwners) {
+      byOwnerId.set(id, { status: 'insufficient_data', breakdown: null });
+    }
+    return { callerHasTasteData: false, byOwnerId };
+  }
+
+  const comparableOwners = uniqueOtherOwners.filter((id) => (prefCountMap.get(id) ?? 0) > 0);
+  for (const id of uniqueOtherOwners) {
+    if ((prefCountMap.get(id) ?? 0) === 0) {
+      byOwnerId.set(id, { status: 'insufficient_data', breakdown: null });
+    }
+  }
+
+  if (comparableOwners.length === 0) {
+    return { callerHasTasteData: true, byOwnerId };
+  }
+
+  const ownerPlaceholders = comparableOwners.map(() => '?').join(', ');
+  const [simRows] = await dbPool.query<RowDataPacket[]>(
+    `SELECT
+       b.${safeIdent(s.prefUserId)} AS owner_user_id,
+       LOWER(TRIM(a.${safeIdent(s.prefType)})) AS preference_type,
+       SUM(
+         LEAST(
+           a.${safeIdent(s.prefScore)} / ?,
+           b.${safeIdent(s.prefScore)} / ?
+         )
+       ) AS type_sim
+     FROM user_preference a
+     INNER JOIN user_preference b
+       ON LOWER(TRIM(a.${safeIdent(s.prefType)})) = LOWER(TRIM(b.${safeIdent(s.prefType)}))
+      AND LOWER(TRIM(a.${safeIdent(s.prefValue)})) = LOWER(TRIM(b.${safeIdent(s.prefValue)}))
+     WHERE a.${safeIdent(s.prefUserId)} = ?
+       AND b.${safeIdent(s.prefUserId)} IN (${ownerPlaceholders})
+     GROUP BY b.${safeIdent(s.prefUserId)}, LOWER(TRIM(a.${safeIdent(s.prefType)}))`,
+    [divisor, divisor, callerUserId, ...comparableOwners]
+  );
+
+  const rawByOwner = new Map<number, { color: number; emotion: number; style: number }>();
+  for (const oid of comparableOwners) {
+    rawByOwner.set(oid, { color: 0, emotion: 0, style: 0 });
+  }
+
+  for (const r of simRows) {
+    const oid = Number(r.owner_user_id);
+    const entry = rawByOwner.get(oid);
+    if (!entry) continue;
+    const type = String(r.preference_type || '').toLowerCase();
+    const val = Math.min(1, Math.max(0, Number(r.type_sim ?? 0)));
+    if (type === 'color') entry.color = val;
+    else if (type === 'emotion') entry.emotion = val;
+    else if (type === 'style') entry.style = val;
+  }
+
+  for (const oid of comparableOwners) {
+    const raw = rawByOwner.get(oid)!;
+    const total = roundTwoDecimals((raw.color * 0.5 + raw.emotion * 0.3 + raw.style * 0.2) * 100);
+    byOwnerId.set(oid, {
+      status: 'computed',
+      breakdown: {
+        total,
+        color: roundTwoDecimals(raw.color * 100),
+        emotion: roundTwoDecimals(raw.emotion * 100),
+        style: roundTwoDecimals(raw.style * 100),
+      },
+    });
+  }
+
+  return { callerHasTasteData: true, byOwnerId };
+}
+
+function ownerNicknameExpr(s: ReturnType<typeof resolveSchemaCols>): string {
+  const parts: string[] = [];
+  if (s.userDisplayCol) {
+    parts.push(`NULLIF(TRIM(u.${safeIdent(s.userDisplayCol)}), '')`);
+  }
+  if (s.userUsernameCol && s.userUsernameCol !== s.userDisplayCol) {
+    parts.push(`NULLIF(TRIM(u.${safeIdent(s.userUsernameCol)}), '')`);
+  }
+  parts.push(`CONCAT('user_', u.${safeIdent(s.userIdCol)})`);
+  return `COALESCE(${parts.join(', ')})`;
+}
+
+export async function getPublicCollections(options: {
+  callerUserId: number | null;
+  sort?: string;
+}): Promise<PublicCollectionsResponse> {
+  const dbPool = getPool();
+  const registry = await getSchemaRegistry(dbPool);
+  const s = resolveSchemaCols(registry);
+
+  if (!s.collIsPublic) {
+    return {
+      sort: 'popular',
+      canSortBySimilarity: false,
+      callerHasTasteData: false,
+      isAuthenticated: options.callerUserId !== null,
+      total: 0,
+      items: [],
+    };
+  }
+
+  const callerId = options.callerUserId;
+  const isAuthenticated = callerId !== null && Number.isInteger(callerId);
+
+  const [collRows] = await dbPool.query<RowDataPacket[]>(
+    `WITH coll_artwork_counts AS (
+       SELECT
+         ${safeIdent(s.caCollId)} AS collection_id,
+         COUNT(DISTINCT ${safeIdent(s.caArtworkId)}) AS artwork_count
+       FROM collection_artwork
+       GROUP BY ${safeIdent(s.caCollId)}
+     )${
+       s.hasCollLikeTable
+         ? `,
+     coll_like_counts AS (
+       SELECT
+         ${safeIdent(s.clCollId)} AS collection_id,
+         COUNT(DISTINCT ${safeIdent(s.clUserId)}) AS like_count
+       FROM collection_like
+       GROUP BY ${safeIdent(s.clCollId)}
+     )`
+         : ''
+     }
+     SELECT
+       c.${safeIdent(s.collId)} AS collection_id,
+       c.${safeIdent(s.collName)} AS collection_name,
+       ${s.collDesc ? `c.${safeIdent(s.collDesc)} AS description` : 'NULL AS description'},
+       ${s.collCreated ? `c.${safeIdent(s.collCreated)} AS created_at` : 'NULL AS created_at'},
+       c.${safeIdent(s.collUserId)} AS owner_user_id,
+       ${ownerNicknameExpr(s)} AS owner_nickname,
+       COALESCE(cac.artwork_count, 0) AS artwork_count,
+       ${s.hasCollLikeTable ? 'COALESCE(clc.like_count, 0) AS like_count' : '0 AS like_count'},
+       ${
+         s.hasCollLikeTable && isAuthenticated
+           ? `EXISTS (
+                SELECT 1 FROM collection_like mycl
+                WHERE mycl.${safeIdent(s.clCollId)} = c.${safeIdent(s.collId)}
+                  AND mycl.${safeIdent(s.clUserId)} = ?
+              ) AS is_liked_by_me`
+           : '0 AS is_liked_by_me'
+       }
+     FROM collection c
+     INNER JOIN users u ON c.${safeIdent(s.collUserId)} = u.${safeIdent(s.userIdCol)}
+     LEFT JOIN coll_artwork_counts cac ON cac.collection_id = c.${safeIdent(s.collId)}
+     ${
+       s.hasCollLikeTable
+         ? `LEFT JOIN coll_like_counts clc ON clc.collection_id = c.${safeIdent(s.collId)}`
+         : ''
+     }
+     WHERE c.${safeIdent(s.collIsPublic)} = 1`,
+    s.hasCollLikeTable && isAuthenticated ? [callerId] : []
+  );
+
+  if (collRows.length === 0) {
+    let callerHasTasteData = false;
+    if (isAuthenticated) {
+      const simRes = await computeTasteSimilaritiesForUsers(dbPool, s, callerId!, []);
+      callerHasTasteData = simRes.callerHasTasteData;
+    }
+    const canSortBySimilarity = isAuthenticated && callerHasTasteData;
+    const requested = options.sort;
+    const effectiveSort: PublicCollectionSort =
+      requested === 'similar' && canSortBySimilarity
+        ? 'similar'
+        : requested === 'latest'
+          ? 'latest'
+          : 'popular';
+    return {
+      sort: effectiveSort,
+      canSortBySimilarity,
+      callerHasTasteData,
+      isAuthenticated,
+      total: 0,
+      items: [],
+    };
+  }
+
+  const collectionIds = collRows.map((r) => String(r.collection_id));
+  const ownerIds = collRows.map((r) => Number(r.owner_user_id));
+
+  const coverPlaceholders = collectionIds.map(() => '?').join(', ');
+  const [coverRows] = await dbPool.query<RowDataPacket[]>(
+    `SELECT
+       ca.${safeIdent(s.caCollId)} AS collection_id,
+       a.${safeIdent(s.awImageUrl)} AS image_url,
+       ${s.awLicense ? `a.${safeIdent(s.awLicense)} AS image_license` : 'NULL AS image_license'}
+     FROM collection_artwork ca
+     INNER JOIN artwork a ON ca.${safeIdent(s.caArtworkId)} = a.${safeIdent(s.awId)}
+     WHERE ca.${safeIdent(s.caCollId)} IN (${coverPlaceholders})
+     ORDER BY ca.${safeIdent(s.caCollId)} ASC, ${
+       s.caOrder ? `ca.${safeIdent(s.caOrder)} ASC` : `a.${safeIdent(s.awId)} ASC`
+     }`,
+    collectionIds
+  );
+
+  const coversByColl = new Map<string, string[]>();
+  for (const r of coverRows) {
+    const cid = String(r.collection_id);
+    const list = coversByColl.get(cid) ?? [];
+    if (list.length >= 4) continue;
+    const lic = evaluateImageLicense(r.image_license);
+    const imgUrl = sanitizeHttpUrl(r.image_url);
+    if (lic.verified && imgUrl) {
+      list.push(imgUrl);
+      coversByColl.set(cid, list);
+    }
+  }
+
+  let callerHasTasteData = false;
+  let similarityMap = new Map<
+    number,
+    {
+      status: 'computed' | 'insufficient_data' | 'self';
+      breakdown: TasteSimilarityBreakdown | null;
+    }
+  >();
+
+  if (isAuthenticated) {
+    const simResult = await computeTasteSimilaritiesForUsers(dbPool, s, callerId!, ownerIds);
+    callerHasTasteData = simResult.callerHasTasteData;
+    similarityMap = simResult.byOwnerId;
+  }
+
+  const canSortBySimilarity = isAuthenticated && callerHasTasteData;
+  const requestedSort = options.sort;
+  const effectiveSort: PublicCollectionSort =
+    requestedSort === 'similar' && canSortBySimilarity
+      ? 'similar'
+      : requestedSort === 'latest'
+        ? 'latest'
+        : canSortBySimilarity && !requestedSort
+          ? 'similar'
+          : 'popular';
+
+  const items: PublicCollectionSummary[] = collRows.map((r) => {
+    const cid = String(r.collection_id);
+    const ownerUserId = Number(r.owner_user_id);
+    const isOwner = isAuthenticated && callerId === ownerUserId;
+    const simEntry = isAuthenticated ? similarityMap.get(ownerUserId) : undefined;
+
+    return {
+      id: cid,
+      name: String(r.collection_name || '이름 없는 컬렉션'),
+      description: r.description ? String(r.description) : null,
+      ownerUserId,
+      ownerNickname: String(r.owner_nickname || `user_${ownerUserId}`),
+      isOwner,
+      artworkCount: Number(r.artwork_count ?? 0),
+      likeCount: Number(r.like_count ?? 0),
+      isLikedByMe: parseOptionalBool(r.is_liked_by_me) === true,
+      coverImages: coversByColl.get(cid) ?? [],
+      tasteSimilarity: isAuthenticated ? simEntry?.breakdown ?? null : null,
+      tasteSimilarityStatus: !isAuthenticated
+        ? 'unauthenticated'
+        : isOwner
+          ? 'self'
+          : simEntry?.status ?? 'insufficient_data',
+      createdAt: r.created_at ? String(r.created_at) : null,
+    };
+  });
+
+  items.sort((a, b) => {
+    if (effectiveSort === 'similar') {
+      const rankStatus = (item: PublicCollectionSummary): number => {
+        if (item.tasteSimilarityStatus === 'computed') return 0;
+        if (item.tasteSimilarityStatus === 'self') return 1;
+        return 2;
+      };
+      const ra = rankStatus(a);
+      const rb = rankStatus(b);
+      if (ra !== rb) return ra - rb;
+      if (ra === 0) {
+        const sa = a.tasteSimilarity?.total ?? 0;
+        const sb = b.tasteSimilarity?.total ?? 0;
+        if (sa !== sb) return sb - sa;
+      }
+      if (a.likeCount !== b.likeCount) return b.likeCount - a.likeCount;
+      return compareIdsDesc(a.id, b.id);
+    }
+
+    if (effectiveSort === 'latest') {
+      if (a.createdAt && b.createdAt && a.createdAt !== b.createdAt) {
+        return b.createdAt.localeCompare(a.createdAt);
+      }
+      return compareIdsDesc(a.id, b.id);
+    }
+
+    // popular
+    if (a.likeCount !== b.likeCount) return b.likeCount - a.likeCount;
+    if (a.artworkCount !== b.artworkCount) return b.artworkCount - a.artworkCount;
+    return compareIdsDesc(a.id, b.id);
+  });
+
+  return {
+    sort: effectiveSort,
+    canSortBySimilarity,
+    callerHasTasteData,
+    isAuthenticated,
+    total: items.length,
+    items,
+  };
+}
+
+function compareIdsDesc(a: string, b: string): number {
+  const na = Number(a);
+  const nb = Number(b);
+  if (Number.isFinite(na) && Number.isFinite(nb)) {
+    return nb - na;
+  }
+  return b.localeCompare(a);
+}
+
+export async function getPublicCollectionDetail(
+  collectionId: string,
+  callerUserId: number | null
+): Promise<{
+  status: 'not_found' | 'forbidden' | 'ok';
+  collection?: PublicCollectionDetail;
+}> {
+  const dbPool = getPool();
+  const registry = await getSchemaRegistry(dbPool);
+  const s = resolveSchemaCols(registry);
+
+  const isAuthenticated = callerUserId !== null && Number.isInteger(callerUserId);
+
+  const [collRows] = await dbPool.query<RowDataPacket[]>(
+    `SELECT
+       c.${safeIdent(s.collId)} AS collection_id,
+       c.${safeIdent(s.collName)} AS collection_name,
+       ${s.collDesc ? `c.${safeIdent(s.collDesc)} AS description` : 'NULL AS description'},
+       ${s.collCreated ? `c.${safeIdent(s.collCreated)} AS created_at` : 'NULL AS created_at'},
+       ${s.collIsPublic ? `c.${safeIdent(s.collIsPublic)} AS is_public` : '0 AS is_public'},
+       c.${safeIdent(s.collUserId)} AS owner_user_id,
+       ${ownerNicknameExpr(s)} AS owner_nickname,
+       ${
+         s.hasCollLikeTable
+           ? `(SELECT COUNT(DISTINCT cl.${safeIdent(s.clUserId)})
+               FROM collection_like cl
+               WHERE cl.${safeIdent(s.clCollId)} = c.${safeIdent(s.collId)}) AS like_count`
+           : '0 AS like_count'
+       },
+       ${
+         s.hasCollLikeTable && isAuthenticated
+           ? `EXISTS (
+                SELECT 1 FROM collection_like mycl
+                WHERE mycl.${safeIdent(s.clCollId)} = c.${safeIdent(s.collId)}
+                  AND mycl.${safeIdent(s.clUserId)} = ?
+              ) AS is_liked_by_me`
+           : '0 AS is_liked_by_me'
+       }
+     FROM collection c
+     INNER JOIN users u ON c.${safeIdent(s.collUserId)} = u.${safeIdent(s.userIdCol)}
+     WHERE c.${safeIdent(s.collId)} = ?
+     LIMIT 1`,
+    s.hasCollLikeTable && isAuthenticated ? [callerIdOrNull(callerUserId), collectionId] : [collectionId]
+  );
+
+  if (collRows.length === 0) {
+    return { status: 'not_found' };
+  }
+
+  const cr = collRows[0];
+  const ownerUserId = Number(cr.owner_user_id);
+  const isPublic = parseOptionalBool(cr.is_public) === true;
+  const isOwner = isAuthenticated && callerUserId === ownerUserId;
+
+  if (!isPublic && !isOwner) {
+    return { status: 'forbidden' };
+  }
+
+  const [itemRows] = await dbPool.query<RowDataPacket[]>(
+    `SELECT ${artworkSelectColumns(s)}
+     FROM collection_artwork ca
+     INNER JOIN artwork a ON ca.${safeIdent(s.caArtworkId)} = a.${safeIdent(s.awId)}
+     ${artworkJoins(s)}
+     WHERE ca.${safeIdent(s.caCollId)} = ?
+     ORDER BY ${s.caOrder ? `ca.${safeIdent(s.caOrder)} ASC` : `a.${safeIdent(s.awId)} ASC`}`,
+    [collectionId]
+  );
+
+  const artworkIds = Array.from(new Set(itemRows.map((r) => String(r.artwork_id))));
+  const [colorsMap, emotionsMap] = await Promise.all([
+    fetchColorsForArtworks(dbPool, s, artworkIds),
+    fetchTopEmotionsForArtworks(dbPool, s, artworkIds),
+  ]);
+
+  const artworks = itemRows.map((r) => mapRowToArtworkSummary(r, colorsMap, emotionsMap));
+  const coverImages = artworks
+    .filter((w) => w.rightsVerified && Boolean(w.imageUrl))
+    .map((w) => w.imageUrl as string)
+    .slice(0, 4);
+
+  let tasteSimilarity: TasteSimilarityBreakdown | null = null;
+  let tasteSimilarityStatus: PublicCollectionDetail['tasteSimilarityStatus'] = 'unauthenticated';
+
+  if (isAuthenticated) {
+    if (isOwner) {
+      tasteSimilarityStatus = 'self';
+    } else {
+      const simResult = await computeTasteSimilaritiesForUsers(dbPool, s, callerUserId!, [
+        ownerUserId,
+      ]);
+      const entry = simResult.byOwnerId.get(ownerUserId);
+      tasteSimilarity = entry?.breakdown ?? null;
+      tasteSimilarityStatus = entry?.status ?? 'insufficient_data';
+    }
+  }
+
+  return {
+    status: 'ok',
+    collection: {
+      id: String(cr.collection_id),
+      name: String(cr.collection_name || '이름 없는 컬렉션'),
+      description: cr.description ? String(cr.description) : null,
+      ownerUserId,
+      ownerNickname: String(cr.owner_nickname || `user_${ownerUserId}`),
+      isOwner,
+      isPublic,
+      artworkCount: artworks.length,
+      likeCount: Number(cr.like_count ?? 0),
+      isLikedByMe: parseOptionalBool(cr.is_liked_by_me) === true,
+      coverImages,
+      artworks,
+      tasteSimilarity,
+      tasteSimilarityStatus,
+      createdAt: cr.created_at ? String(cr.created_at) : null,
+    },
+  };
+}
+
+function callerIdOrNull(id: number | null): number {
+  return id ?? -1;
+}
+
+export async function toggleDbCollectionLike(
+  userId: number,
+  collectionId: string,
+  liked: boolean
+): Promise<{
+  status: 'ok' | 'not_found' | 'forbidden_private' | 'self_like_not_allowed' | 'write_denied';
+  likeCount?: number;
+  isLikedByMe?: boolean;
+}> {
+  if (!Number.isInteger(userId) || userId <= 3) {
+    return { status: 'write_denied' };
+  }
+
+  const dbPool = getPool();
+  const registry = await getSchemaRegistry(dbPool);
+  const s = resolveSchemaCols(registry);
+
+  if (!s.hasCollLikeTable || !s.collIsPublic) {
+    return { status: 'write_denied' };
+  }
+
+  const conn = await dbPool.getConnection();
+  try {
+    await conn.beginTransaction();
+    const [collRows] = await conn.query<RowDataPacket[]>(
+      `SELECT
+         ${safeIdent(s.collId)} AS collection_id,
+         ${safeIdent(s.collUserId)} AS owner_user_id,
+         ${safeIdent(s.collIsPublic)} AS is_public
+       FROM collection
+       WHERE ${safeIdent(s.collId)} = ?
+       LIMIT 1`,
+      [collectionId]
+    );
+
+    if (collRows.length === 0) {
+      await conn.rollback();
+      return { status: 'not_found' };
+    }
+
+    const row = collRows[0];
+    const ownerUserId = Number(row.owner_user_id);
+    const isPublic = parseOptionalBool(row.is_public) === true;
+
+    if (ownerUserId === userId) {
+      await conn.rollback();
+      return { status: 'self_like_not_allowed' };
+    }
+
+    if (!isPublic) {
+      await conn.rollback();
+      return { status: 'forbidden_private' };
+    }
+
+    if (liked) {
+      if (s.clCreated) {
+        await conn.query(
+          `INSERT IGNORE INTO collection_like (${safeIdent(s.clUserId)}, ${safeIdent(s.clCollId)}, ${safeIdent(s.clCreated)})
+           VALUES (?, ?, NOW())`,
+          [userId, collectionId]
+        );
+      } else {
+        await conn.query(
+          `INSERT IGNORE INTO collection_like (${safeIdent(s.clUserId)}, ${safeIdent(s.clCollId)})
+           VALUES (?, ?)`,
+          [userId, collectionId]
+        );
+      }
+    } else {
+      await conn.query(
+        `DELETE FROM collection_like
+         WHERE ${safeIdent(s.clUserId)} = ?
+           AND ${safeIdent(s.clCollId)} = ?`,
+        [userId, collectionId]
+      );
+    }
+
+    const [cntRows] = await conn.query<RowDataPacket[]>(
+      `SELECT COUNT(DISTINCT ${safeIdent(s.clUserId)}) AS like_count
+       FROM collection_like
+       WHERE ${safeIdent(s.clCollId)} = ?`,
+      [collectionId]
+    );
+    const likeCount = Number(cntRows[0]?.like_count ?? 0);
+
+    await conn.commit();
+    return {
+      status: 'ok',
+      likeCount,
+      isLikedByMe: liked,
+    };
+  } catch (err) {
+    await conn.rollback().catch(() => {});
+    if (isWriteDeniedError(err)) {
+      return { status: 'write_denied' };
+    }
+    throw err;
+  } finally {
+    conn.release();
+  }
+}
+
 
