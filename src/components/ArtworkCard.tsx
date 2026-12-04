@@ -304,10 +304,11 @@ export const ArtworkCard: React.FC<ArtworkCardProps> = ({
           {artwork.yearDisplay && <span>{artwork.yearDisplay}</span>}
           {artwork.yearDisplay && artwork.museumName && <span aria-hidden="true">·</span>}
           {artwork.museumName && <span>{artwork.museumName}</span>}
-          {(artwork.yearDisplay || artwork.museumName) && artwork.styleName && (
-            <span aria-hidden="true">·</span>
+          {(artwork.yearDisplay || artwork.museumName) &&
+            (artwork.styleNameKr || artwork.styleName) && <span aria-hidden="true">·</span>}
+          {(artwork.styleNameKr || artwork.styleName) && (
+            <span>{artwork.styleNameKr || artwork.styleName}</span>
           )}
-          {artwork.styleName && <span>{artwork.styleName}</span>}
         </div>
         {artwork.topEmotion && (
           <p className="text-[11px] text-[#5C5852] tabular-nums pt-0.5">

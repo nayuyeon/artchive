@@ -40,6 +40,7 @@ export type ColorFamilyKey =
 export interface FilterOption {
   id: string;
   name: string;
+  nameKr?: string | null;
   subLabel?: string | null;
 }
 
@@ -92,6 +93,7 @@ export interface ArtworkSummary {
   museumName: string | null;
   styleId: string | null;
   styleName: string | null;
+  styleNameKr?: string | null;
   imageUrl: string | null;
   sourceUrl: string | null;
   rightsVerified: boolean;

@@ -241,7 +241,7 @@ export const ArtworkDetailView: React.FC<ArtworkDetailViewProps> = ({
         <div className="lg:col-span-5 space-y-8">
           <div className="border-b border-[#E4DFD5] pb-6">
             <p className="text-xs tracking-widest text-[#6B6861] mb-2">
-              {detail.styleName || 'ARCHIVAL WORK'}
+              {detail.styleNameKr || detail.styleName || 'ARCHIVAL WORK'}
             </p>
             <h1 className="font-editorial text-3xl sm:text-4xl font-semibold text-[#141413] leading-tight">
               {detail.title}
@@ -302,7 +302,7 @@ export const ArtworkDetailView: React.FC<ArtworkDetailViewProps> = ({
               <div className="py-3 flex justify-between gap-4">
                 <dt className="text-[#6B6861] shrink-0">미술 사조</dt>
                 <dd className="text-[#141413] text-right">
-                  {detail.styleName || '정보 없음'}
+                  {detail.styleNameKr || detail.styleName || '정보 없음'}
                 </dd>
               </div>
               <div className="py-3 flex justify-between gap-4">

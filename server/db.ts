@@ -448,6 +448,7 @@ function resolveSchemaCols(registry: SchemaRegistry) {
 
     stylePk: pickCol(styleCols, ['art_style_id', 'style_id', 'id']) || 'art_style_id',
     styleName: pickCol(styleCols, ['name', 'style_name', 'art_style_name', 'name_en']) || 'name',
+    styleNameKr: pickCol(styleCols, ['style_name_kr', 'name_kr', 'name_ko']),
 
     emoPk: pickCol(emotionCols, ['emotion_id', 'id']) || 'emotion_id',
     emoName: pickCol(emotionCols, ['emotion_name', 'name']) || 'emotion_name',
@@ -585,9 +586,15 @@ export async function getFilters(): Promise<FiltersResponse> {
        ORDER BY ${safeIdent(s.museumName)} ASC`
     ),
     dbPool.query<RowDataPacket[]>(
-      `SELECT ${safeIdent(s.stylePk)} AS id, ${safeIdent(s.styleName)} AS name
+      `SELECT ${safeIdent(s.stylePk)} AS id, ${safeIdent(s.styleName)} AS name${
+        s.styleNameKr ? `, ${safeIdent(s.styleNameKr)} AS name_kr` : ', NULL AS name_kr'
+      }
        FROM art_style
-       ORDER BY ${safeIdent(s.styleName)} ASC`
+       ORDER BY ${
+         s.styleNameKr
+           ? `COALESCE(NULLIF(TRIM(${safeIdent(s.styleNameKr)}), ''), ${safeIdent(s.styleName)})`
+           : safeIdent(s.styleName)
+       } ASC`
     ),
     dbPool.query<RowDataPacket[]>(
       `SELECT ${safeIdent(s.emoPk)} AS id, ${safeIdent(s.emoNameKr)} AS name, ${safeIdent(s.emoName)} AS subLabel
@@ -615,11 +622,17 @@ export async function getFilters(): Promise<FiltersResponse> {
     subLabel: r.subLabel ? String(r.subLabel) : null,
   }));
 
-  const styles: FilterOption[] = styleRows.map((r) => ({
-    id: String(r.id),
-    name: String(r.name),
-    subLabel: null,
-  }));
+  const styles: FilterOption[] = styleRows.map((r) => {
+    const enName = String(r.name);
+    const krName =
+      r.name_kr != null && String(r.name_kr).trim() ? String(r.name_kr).trim() : null;
+    return {
+      id: String(r.id),
+      name: enName,
+      nameKr: krName,
+      subLabel: krName ? enName : null,
+    };
+  });
 
   const emotions: FilterOption[] = emotionRows.map((r) => ({
     id: String(r.id),
@@ -784,6 +797,10 @@ function mapRowToArtworkSummary(
     museumName: row.museum_name ? String(row.museum_name) : null,
     styleId: row.art_style_id != null ? String(row.art_style_id) : null,
     styleName: row.style_name ? String(row.style_name) : null,
+    styleNameKr:
+      row.style_name_kr != null && String(row.style_name_kr).trim()
+        ? String(row.style_name_kr).trim()
+        : null,
     imageUrl: imageStatus === 'verified' ? rawImg : null,
     sourceUrl,
     rightsVerified: imageStatus === 'verified',
@@ -813,7 +830,8 @@ function artworkSelectColumns(s: ReturnType<typeof resolveSchemaCols>): string {
     ${s.awGallery ? `a.${safeIdent(s.awGallery)} AS gallery` : 'NULL AS gallery'},
     ar.${safeIdent(s.artistName)} AS artist_name,
     m.${safeIdent(s.museumName)} AS museum_name,
-    st.${safeIdent(s.styleName)} AS style_name
+    st.${safeIdent(s.styleName)} AS style_name,
+    ${s.styleNameKr ? `st.${safeIdent(s.styleNameKr)} AS style_name_kr` : 'NULL AS style_name_kr'}
   `;
 }
 
@@ -1345,7 +1363,9 @@ export async function getDbUserTaste(userId: number): Promise<UserTasteResponse>
        FROM emotion`
     ),
     dbPool.query<RowDataPacket[]>(
-      `SELECT ${safeIdent(s.stylePk)} AS id, ${safeIdent(s.styleName)} AS name
+      `SELECT ${safeIdent(s.stylePk)} AS id, ${safeIdent(s.styleName)} AS name${
+        s.styleNameKr ? `, ${safeIdent(s.styleNameKr)} AS name_kr` : ', NULL AS name_kr'
+      }
        FROM art_style`
     ),
     dbPool.query<RowDataPacket[]>(
@@ -1370,9 +1390,15 @@ export async function getDbUserTaste(userId: number): Promise<UserTasteResponse>
     if (info.name) emotionByName.set(info.name.toLowerCase(), info);
   }
 
-  const styleById = new Map<string, string>();
+  const styleById = new Map<string, { name: string; nameKr: string | null }>();
+  const styleByName = new Map<string, { name: string; nameKr: string | null }>();
   for (const sr of styleRows) {
-    styleById.set(String(sr.id), String(sr.name));
+    const enName = String(sr.name ?? '');
+    const krName =
+      sr.name_kr != null && String(sr.name_kr).trim() ? String(sr.name_kr).trim() : null;
+    const info = { name: enName, nameKr: krName };
+    styleById.set(String(sr.id), info);
+    if (enName) styleByName.set(enName.toLowerCase(), info);
   }
 
   const colorPreferences: PreferenceItem[] = [];
@@ -1402,10 +1428,12 @@ export async function getDbUserTaste(userId: number): Promise<UserTasteResponse>
         score,
       });
     } else if (type === 'style') {
-      const resolvedName = styleById.get(rawVal) || rawVal;
+      const st = styleById.get(rawVal) || styleByName.get(rawVal.toLowerCase()) || null;
+      const resolvedLabel = st ? st.nameKr || st.name : rawVal;
       stylePreferences.push({
         value: rawVal,
-        label: resolvedName,
+        label: resolvedLabel,
+        subLabel: st ? st.name : null,
         score,
       });
     }
@@ -1518,11 +1546,14 @@ async function computeSessionPreferences(
       `SELECT
          st.${safeIdent(s.stylePk)} AS style_id,
          st.${safeIdent(s.styleName)} AS style_name,
+         ${s.styleNameKr ? `st.${safeIdent(s.styleNameKr)} AS style_name_kr` : 'NULL AS style_name_kr'},
          COUNT(*) AS cnt
        FROM artwork a
        INNER JOIN art_style st ON a.${safeIdent(s.awStyleId)} = st.${safeIdent(s.stylePk)}
        WHERE a.${safeIdent(s.awId)} IN (${placeholders})
-       GROUP BY st.${safeIdent(s.stylePk)}, st.${safeIdent(s.styleName)}
+       GROUP BY st.${safeIdent(s.stylePk)}, st.${safeIdent(s.styleName)}${
+         s.styleNameKr ? `, st.${safeIdent(s.styleNameKr)}` : ''
+       }
        ORDER BY cnt DESC`,
       artworkIds
     ),
@@ -1548,11 +1579,19 @@ async function computeSessionPreferences(
   }));
 
   const totalStyleCnt = stylePrefRows.reduce((acc, r) => acc + Number(r.cnt ?? 0), 0);
-  const stylePreferences: PreferenceItem[] = stylePrefRows.map((r) => ({
-    value: String(r.style_name),
-    label: String(r.style_name),
-    score: totalStyleCnt > 0 ? Number(r.cnt) / totalStyleCnt : 0,
-  }));
+  const stylePreferences: PreferenceItem[] = stylePrefRows.map((r) => {
+    const enName = String(r.style_name ?? '');
+    const krName =
+      r.style_name_kr != null && String(r.style_name_kr).trim()
+        ? String(r.style_name_kr).trim()
+        : null;
+    return {
+      value: enName,
+      label: krName || enName,
+      subLabel: enName || null,
+      score: totalStyleCnt > 0 ? Number(r.cnt) / totalStyleCnt : 0,
+    };
+  });
 
   // Preserve most-recently-liked order
   const rowMap = new Map(selectedRows.map((r) => [String(r.artwork_id), r]));
@@ -1740,7 +1779,7 @@ export async function getDbUserRecommendations(
         stylePref,
         matchedColorFamily: row.top_matched_color ? String(row.top_matched_color) : null,
         matchedEmotionKr: row.top_matched_emotion ? String(row.top_matched_emotion) : null,
-        styleName: summary.styleName,
+        styleName: summary.styleNameKr || summary.styleName,
       }),
     };
   });
@@ -1920,7 +1959,7 @@ async function computeSessionRecommendations(
         stylePref,
         matchedColorFamily: r.top_matched_color ? String(r.top_matched_color) : null,
         matchedEmotionKr: r.top_matched_emotion ? String(r.top_matched_emotion) : null,
-        styleName: summary.styleName,
+        styleName: summary.styleNameKr || summary.styleName,
       }),
     };
   });

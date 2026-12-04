@@ -243,7 +243,7 @@ export const ExploreView: React.FC<ExploreViewProps> = ({
               <option value="">전체 미술 사조</option>
               {filters.styles.map((style) => (
                 <option key={style.id} value={style.id}>
-                  {style.name}
+                  {style.nameKr || style.name}
                 </option>
               ))}
             </select>
