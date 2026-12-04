@@ -1,0 +1,20 @@
+-- DML examples only; no actual user records or restricted source datasets.
+-- Run only on an isolated test DB after loading authorized data.
+-- These commented parameterized templates are for application use.
+-- INSERT INTO museum (museum_name,country,city,website) VALUES (?,?,?,?);
+-- INSERT INTO artist (artist_name) VALUES (?);
+-- INSERT INTO art_style (style_name) VALUES (?);
+-- INSERT INTO artwork (artwork_id,artist_id,museum_id,style_id,title,creation_year_start,creation_year_end,image_url,image_license,source_url,artemis_id)
+-- VALUES (?,?,?,?,?,?,?,?,?,?,?);
+-- INSERT INTO emotion (emotion_name,emotion_name_kr) VALUES (?,?);
+-- INSERT INTO artwork_emotion (artwork_id,emotion_id,response_count) VALUES (?,?,?);
+-- INSERT INTO artwork_color (artwork_id,color_rank,hex_code,hue,saturation,lightness,color_ratio,color_family) VALUES (?,?,?,?,?,?,?,?);
+-- INSERT INTO artwork_color_stats (artwork_id,average_saturation,average_lightness,analysis_source_url,analysis_method) VALUES (?,?,?,?,?);
+-- INSERT INTO users (nickname,email) VALUES (?,?);
+-- INSERT INTO user_feedback (user_id,artwork_id,rating,is_liked) VALUES (?,?,NULL,TRUE)
+-- ON DUPLICATE KEY UPDATE is_liked=TRUE;
+-- INSERT INTO collection (user_id,collection_name,description,is_public) VALUES (?,?,?,FALSE);
+-- INSERT INTO collection_artwork (collection_id,artwork_id) VALUES (?,?);
+-- INSERT INTO collection_like (user_id,collection_id) VALUES (?,?);
+-- All write requests require server-side authentication, ownership/visibility checks.
+-- ? placeholders are bound in mysql2, not pasted directly into SQL Editor.

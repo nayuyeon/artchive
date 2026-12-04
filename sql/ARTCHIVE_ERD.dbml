@@ -1,0 +1,147 @@
+Project ARTCHIVE {
+  database_type: 'MySQL'
+  Note: 'TiDB Cloud metadata 2026-12-04; 13 tables. VIEWs documented separately.'
+}
+
+Table museum {
+  museum_id int [pk, not null, increment]
+  museum_name varchar(200) [not null, unique]
+  country varchar(100)
+  city varchar(100)
+  website varchar(500)
+}
+
+Table artist {
+  artist_id int [pk, not null, increment]
+  artist_name varchar(200) [not null]
+}
+
+Table art_style {
+  style_id int [pk, not null, increment]
+  style_name varchar(100) [not null, unique]
+}
+
+Table emotion {
+  emotion_id int [pk, not null, increment]
+  emotion_name varchar(50) [not null, unique]
+  emotion_name_kr varchar(50) [not null]
+}
+
+Table users {
+  user_id int [pk, not null, increment]
+  nickname varchar(50) [not null]
+  email varchar(255) [not null, unique]
+  created_at datetime [default: `CURRENT_TIMESTAMP`]
+}
+
+Table artwork {
+  artwork_id varchar(30) [pk, not null]
+  artist_id int [not null]
+  museum_id int [not null]
+  style_id int
+  title varchar(500) [not null]
+  creation_year_start smallint
+  creation_year_end smallint
+  image_url text
+  image_license varchar(100)
+  source_url text
+  is_on_view tinyint(1)
+  gallery varchar(200)
+  artemis_id varchar(500)
+  indexes {
+    artist_id [name: 'fk_1']
+    museum_id [name: 'fk_2']
+    style_id [name: 'fk_3']
+  }
+}
+
+Table artwork_emotion {
+  artwork_id varchar(30) [not null]
+  emotion_id int [not null]
+  response_count "int unsigned" [not null]
+  indexes {
+    (artwork_id, emotion_id) [pk]
+    emotion_id [name: 'fk_2']
+  }
+}
+
+Table artwork_color {
+  artwork_id varchar(30) [not null]
+  color_rank "tinyint unsigned" [not null]
+  hex_code char(7) [not null]
+  hue decimal(5,2)
+  saturation decimal(5,2) [not null]
+  lightness decimal(5,2) [not null]
+  color_ratio decimal(7,6) [not null]
+  color_family varchar(20) [not null]
+  indexes {
+    (artwork_id, color_rank) [pk]
+  }
+}
+
+Table artwork_color_stats {
+  artwork_id varchar(30) [pk, not null]
+  average_saturation decimal(5,2) [not null]
+  average_lightness decimal(5,2) [not null]
+  analysis_source_url text
+  analysis_method varchar(100)
+}
+
+Table user_feedback {
+  user_id int [not null]
+  artwork_id varchar(30) [not null]
+  rating "tinyint unsigned"
+  is_liked tinyint(1) [default: 0]
+  updated_at datetime [default: `CURRENT_TIMESTAMP`, note: 'ON UPDATE CURRENT_TIMESTAMP']
+  indexes {
+    (user_id, artwork_id) [pk]
+    artwork_id [name: 'fk_2']
+  }
+}
+
+Table collection {
+  collection_id int [pk, not null, increment]
+  user_id int [not null]
+  collection_name varchar(100) [not null]
+  description text
+  created_at datetime [default: `CURRENT_TIMESTAMP`]
+  is_public tinyint(1) [not null, default: 0]
+  indexes {
+    user_id [name: 'fk_1']
+  }
+}
+
+Table collection_artwork {
+  collection_id int [not null]
+  artwork_id varchar(30) [not null]
+  saved_at datetime [default: `CURRENT_TIMESTAMP`]
+  indexes {
+    (collection_id, artwork_id) [pk]
+    artwork_id [name: 'fk_2']
+  }
+}
+
+Table collection_like {
+  user_id int [not null]
+  collection_id int [not null]
+  created_at datetime [default: `CURRENT_TIMESTAMP`]
+  indexes {
+    (user_id, collection_id) [pk]
+    collection_id [name: 'fk_2']
+  }
+}
+
+Ref: artwork.artist_id > artist.artist_id [delete: no action, update: no action]
+Ref: artwork.museum_id > museum.museum_id [delete: no action, update: no action]
+Ref: artwork.style_id > art_style.style_id [delete: no action, update: no action]
+Ref: artwork_color.artwork_id > artwork.artwork_id [delete: no action, update: no action]
+Ref: artwork_color_stats.artwork_id - artwork.artwork_id [delete: no action, update: no action]
+Ref: artwork_emotion.artwork_id > artwork.artwork_id [delete: no action, update: no action]
+Ref: artwork_emotion.emotion_id > emotion.emotion_id [delete: no action, update: no action]
+Ref: collection.user_id > users.user_id [delete: no action, update: no action]
+Ref: collection_artwork.collection_id > collection.collection_id [delete: no action, update: no action]
+Ref: collection_artwork.artwork_id > artwork.artwork_id [delete: no action, update: no action]
+Ref: collection_like.user_id > users.user_id [delete: cascade, update: no action]
+Ref: collection_like.collection_id > collection.collection_id [delete: cascade, update: no action]
+Ref: user_feedback.user_id > users.user_id [delete: no action, update: no action]
+Ref: user_feedback.artwork_id > artwork.artwork_id [delete: no action, update: no action]
