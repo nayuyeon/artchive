@@ -78,7 +78,9 @@ TiDB Cloud(MySQL 호환 SQL)를 사용하며, 작품 데이터와 이용자 활�
 
 ### 전체 ERD
 
-![ARTCHIVE 전체 ERD](docs/ARTCHIVE_ERD.png)
+![ARTCHIVE 전체 ERD (한국어 사조 컬럼 추가 전)](docs/ARTCHIVE_ERD.png)
+
+위 PNG는 `style_name_kr` 추가 전의 이미지입니다. 최신 속성은 아래 DBML 원본에 반영되어 있으며 PNG는 재내보내기가 필요합니다.
 
 [ERD 설계 원본(DBML)](sql/ARTCHIVE_ERD.dbml) · [SQL 제출 자료](sql/README.md)
 
@@ -133,6 +135,10 @@ erDiagram
 위 도식은 13개 기본 테이블의 핵심 관계를 요약한 것으로, 전체 속성 및 물리적 제약조건은 생략했습니다. 색감 분석이 없는 작품도 있으므로 `artwork_color_stats`는 작품당 0 또는 1행입니다.
 
 작품-감정, 이용자-작품, 컬렉션-작품, 이용자-컬렉션의 M:N 관계는 중간 테이블로 해소합니다. 복합 기본키를 사용하여 동일한 관계의 중복 저장을 방지합니다.
+
+### 미술 사조의 다국어 메타데이터
+
+`art_style.style_name`은 원본 영문 분류 및 추천 로직의 식별값으로 유지하며, `style_name_kr`(VARCHAR(100), NULL 허용)은 한국어 화면 표시용으로 추가했습니다. [한국어 명칭 입력 SQL](sql/08_style_localization.sql)은 기존 영문명을 변경하지 않습니다. AI Studio에서 변경한 화면 코드는 GitHub 동기화 및 배포 검증이 필요합니다.
 
 ### VIEW
 

@@ -19,6 +19,7 @@ Table artist {
 Table art_style {
   style_id int [pk, not null, increment]
   style_name varchar(100) [not null, unique]
+  style_name_kr varchar(100)
 }
 
 Table emotion {

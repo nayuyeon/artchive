@@ -3,7 +3,7 @@
 -- These commented parameterized templates are for application use.
 -- INSERT INTO museum (museum_name,country,city,website) VALUES (?,?,?,?);
 -- INSERT INTO artist (artist_name) VALUES (?);
--- INSERT INTO art_style (style_name) VALUES (?);
+-- INSERT INTO art_style (style_name,style_name_kr) VALUES (?,?);
 -- INSERT INTO artwork (artwork_id,artist_id,museum_id,style_id,title,creation_year_start,creation_year_end,image_url,image_license,source_url,artemis_id)
 -- VALUES (?,?,?,?,?,?,?,?,?,?,?);
 -- INSERT INTO emotion (emotion_name,emotion_name_kr) VALUES (?,?);

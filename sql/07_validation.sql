@@ -29,3 +29,9 @@ SELECT COUNT(*) AS index_count FROM (
 ) i;
 -- Expected: 14 foreign-key columns and 25 distinct indexes.
 SELECT COUNT(*) AS public_collection_count FROM collection WHERE is_public=TRUE;
+
+-- Korean style label coverage; expected 24/24 for the current dataset.
+SELECT COUNT(*) AS total_styles,
+       SUM(CASE WHEN NULLIF(TRIM(style_name_kr),'') IS NOT NULL THEN 1 ELSE 0 END) AS translated_styles
+FROM art_style;
+SELECT style_id,style_name FROM art_style WHERE NULLIF(TRIM(style_name_kr),'') IS NULL;

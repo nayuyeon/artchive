@@ -24,6 +24,7 @@ CREATE TABLE `artist` (
 CREATE TABLE `art_style` (
   `style_id` int NOT NULL AUTO_INCREMENT,
   `style_name` varchar(100) NOT NULL,
+  `style_name_kr` varchar(100) NULL,
   PRIMARY KEY (`style_id`),
   UNIQUE KEY `style_name` (`style_name`)
 );
