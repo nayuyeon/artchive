@@ -7,6 +7,7 @@ import type {
   TasteTestStep,
 } from '../types/artchive';
 import { ArtworkCard } from './ArtworkCard';
+import { pickTopPreference, resolveEmotionArchetype } from '../utils/artTasteType';
 
 interface TasteTestViewProps {
   likedIds: Set<string>;
@@ -196,6 +197,9 @@ export const TasteTestView: React.FC<TasteTestViewProps> = ({
   // Result Screen
   // ============================================================================
   if (result) {
+    const topEmotion = pickTopPreference(result.emotionPreferences);
+    const archetype = resolveEmotionArchetype(topEmotion);
+
     return (
       <section className="max-w-[1600px] mx-auto px-4 sm:px-8 py-8 sm:py-12">
         <div className="mb-6 flex flex-wrap items-center justify-between gap-3">
@@ -248,6 +252,38 @@ export const TasteTestView: React.FC<TasteTestViewProps> = ({
             집계해 나만의 감상 기준을 정리했습니다.
           </p>
         </div>
+
+        {/* Art Taste Type Result Highlight (Reusing exact same archetype logic as MyTasteView) */}
+        <article
+          aria-label="나의 미술 취향 유형"
+          className="mb-8 border border-[#E4DFD5] border-t-2 border-t-[#1F3D31] bg-[#FFFFFF] p-6 sm:p-8 lg:p-10"
+        >
+          <p className="text-xs font-semibold tracking-[0.14em] text-[#1F3D31] mb-2.5">
+            당신의 미술 취향은
+          </p>
+          {archetype ? (
+            <>
+              <h2 className="font-editorial text-2xl sm:text-3xl lg:text-[36px] font-semibold text-[#141413] leading-snug tracking-tight">
+                {archetype.title}
+              </h2>
+              <div className="w-10 h-[2px] bg-[#1F3D31] my-5" aria-hidden="true" />
+              <p className="text-sm sm:text-[15px] text-[#5C5852] leading-[1.85] max-w-3xl">
+                {archetype.description}
+              </p>
+            </>
+          ) : (
+            <>
+              <h2 className="font-editorial text-2xl sm:text-3xl font-semibold text-[#141413] leading-snug tracking-tight">
+                취향 유형을 분류할 수 없습니다
+              </h2>
+              <div className="w-10 h-[2px] bg-[#1F3D31] my-5" aria-hidden="true" />
+              <p className="text-sm text-[#5C5852] leading-[1.8] max-w-3xl">
+                현재 집계된 감정 선호도에서 지정된 대표 감정 유형과 일치하는 항목이 확인되지
+                않았습니다. 아래의 색감·감정·사조 세부 지표에서 감상 경향을 확인하실 수 있습니다.
+              </p>
+            </>
+          )}
+        </article>
 
         {/* DB Save vs Session-Only Distinction Banner */}
         <div

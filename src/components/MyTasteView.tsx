@@ -1,7 +1,8 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { ArrowRight } from 'lucide-react';
 import type { ArtworkSummary, UserTasteResponse } from '../types/artchive';
 import { ArtworkCard } from './ArtworkCard';
+import { ArtTasteTypeCard } from './ArtTasteTypeCard';
 
 interface MyTasteViewProps {
   refreshKey: string;
@@ -34,11 +35,14 @@ export const MyTasteView: React.FC<MyTasteViewProps> = ({
   const [data, setData] = useState<UserTasteResponse | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  const hasLoadedRef = useRef(false);
 
   useEffect(() => {
     let cancelled = false;
     async function load() {
-      setLoading(true);
+      if (!hasLoadedRef.current) {
+        setLoading(true);
+      }
       setError(null);
       try {
         const res = await fetch('/api/me/taste');
@@ -47,7 +51,10 @@ export const MyTasteView: React.FC<MyTasteViewProps> = ({
           throw new Error(payload.error || '취향 데이터를 불러오지 못했습니다.');
         }
         const json: UserTasteResponse = await res.json();
-        if (!cancelled) setData(json);
+        if (!cancelled) {
+          setData(json);
+          hasLoadedRef.current = true;
+        }
       } catch (err) {
         if (!cancelled) {
           setError(err instanceof Error ? err.message : '취향 데이터 조회 오류');
@@ -169,7 +176,10 @@ export const MyTasteView: React.FC<MyTasteViewProps> = ({
         </div>
       ) : (
         <>
-          {/* Liked Artworks List (Top) */}
+          {/* Art Taste Type Result Card (Above Liked Artworks) */}
+          <ArtTasteTypeCard data={data} onSelectArtwork={onSelectArtwork} />
+
+          {/* Liked Artworks List */}
           <div className="mb-14">
             <div className="mb-7 flex flex-col sm:flex-row sm:items-baseline justify-between gap-2">
               <div>
